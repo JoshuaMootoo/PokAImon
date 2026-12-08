@@ -54,8 +54,9 @@ class PokemonBlueEnv(gymnasium.Env):
 
     Training vs live play:
         Training (default) runs headless, silent and as fast as possible.
-        Live play (window="SDL2", emulation_speed=1, sound=True) ticks one
-        frame at a time so the PyBoy window shows every frame with audio.
+        Live play (live=True, usually with sound=True) ticks one frame at a
+        time, rendering and sampling audio every frame, and calls
+        frame_callback after each one so a viewer can draw it and pace it.
         max_steps=None means the episode never truncates.
 
     continue_on_reset:
@@ -86,10 +87,8 @@ class PokemonBlueEnv(gymnasium.Env):
         battle_step_reward: float = 0.02,
         xp_reward_scale: float = 0.001,
         money_reward_scale: float = 0.0005,
-        window: str = "null",
-        emulation_speed: float = 0,
+        live: bool = False,
         sound: bool = False,
-        window_scale: int = 3,
         continue_on_reset: bool = False,
         stuck_reset_tiles: int = 10,
     ):
@@ -115,24 +114,19 @@ class PokemonBlueEnv(gymnasium.Env):
         with open(init_state_path, "rb") as f:
             self.init_state_bytes = f.read()
 
-        self.live = window != "null"
+        self.live = live
         self.continue_on_reset = continue_on_reset
         self.stuck_reset_tiles = stuck_reset_tiles
         self._has_loaded_state = False
-        self.window_closed = False
         # Optional hook called after every emulated frame in live mode
-        # (e.g. to refresh a dashboard).  Signature: fn() -> None
+        # (draw the frame, queue its audio, pace to real time).  fn() -> None
         self.frame_callback = None
         self.total_steps: int = 0   # steps across all episodes / sessions
 
-        # Training: headless, silent, unthrottled.  Live: real window + audio.
-        self.pyboy = PyBoy(
-            rom_path,
-            window=window,
-            scale=window_scale,
-            sound_emulated=sound,
-        )
-        self.pyboy.set_emulation_speed(emulation_speed)
+        # Always headless and unthrottled: a live viewer draws the screen,
+        # plays the audio and paces frames itself via frame_callback.
+        self.pyboy = PyBoy(rom_path, window="null", sound_emulated=sound)
+        self.pyboy.set_emulation_speed(0)
 
         # Spaces
         # memory_features is 17 elements:
@@ -321,12 +315,11 @@ class PokemonBlueEnv(gymnasium.Env):
         if not self.live:
             self.pyboy.tick(frames, render)
             return
-        # Live: one frame at a time so the window draws every frame and audio
-        # is sampled every frame (PyBoy only samples sound on the last frame
-        # of a multi-frame tick).
+        # Live: one frame at a time so every frame is rendered and its audio
+        # sampled (PyBoy only samples sound on the last frame of a
+        # multi-frame tick).
         for _ in range(frames):
-            if not self.pyboy.tick(1, True, True):
-                self.window_closed = True
+            self.pyboy.tick(1, True, True)
             if self.frame_callback is not None:
                 self.frame_callback()
 

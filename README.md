@@ -33,12 +33,14 @@ python stream.py --fresh        # start a new live run from init.state
 python stream.py --model checkpoints/final_model.zip --speed 2 --mute
 ```
 
-- Game window: PyBoy at real Game Boy speed with audio.
-- Dashboard window: current milestone and where the guide is pointing, team
-  stats, and the all-time exploration heatmap.
-- The live run never resets. It autosaves to `saves/live/` every 500 actions and
-  on quit (close the game window, or Q/Esc in the dashboard), and resumes from
-  there next time. The previous save is kept as `*.bak`.
+One window (1280x720, resizable, F for fullscreen) with the game at 4x and its
+audio, plus a dashboard: milestone progress and where the guide is heading,
+badges, team with HP bars, the exploration heatmap for the current area, the
+buttons the AI is pressing, and pop-ups for new areas, battles, level ups and
+catches. M mutes, Q / Esc saves and quits.
+
+The live run never resets. It autosaves to `saves/live/` every 500 actions and
+on quit, and resumes from there next time. The previous save is kept as `*.bak`.
 
 Run `train.py` and `stream.py` side by side to watch the agent improve without
 the game restarting.
