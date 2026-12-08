@@ -157,6 +157,8 @@ class Overlay:
         self.model_flash_until = 0.0
         self.action = None
         self.last_save = None
+        self.perf_text = ""
+        self.learning = None             # dict from stream.Live, None when watch-only
         self.muted = False
         self.toasts = []                 # [(text, color, created)]
         self.panel = None
@@ -603,11 +605,37 @@ class Overlay:
         r = self._chip(s, self.model_label, x, S(22), (10, 14, 26) if flash else TEXT,
                        ACCENT if flash else CARD_EDGE, right=True)
         x = r.left - S(10)
+        if self.learning is not None:
+            x = self._learning_chip(s, x)
         if self.env.pyboy.memory[BATTLE_FLAG]:
             r = self._chip(s, "IN BATTLE", x, S(22), TEXT, RED, right=True)
             x = r.left - S(10)
         if self.muted:
             self._chip(s, "MUTED (M)", x, S(22), TEXT, DIM, right=True)
+
+    def _learning_chip(self, s, x):
+        """'LEARNING · n updates' chip with a sparkline of reward per update."""
+        S = self.S
+        L = self.learning
+        now = L.get("training_now")
+        label = "LEARNING NOW..." if now else f"LEARNING · {L['updates']} updates"
+        bg = _lerp((20, 80, 45), GREEN, 0.6) if now else (30, 70, 50)
+        r = self._chip(s, label, x, S(22), TEXT, bg, right=True)
+        x = r.left - S(10)
+        rewards = L.get("rewards") or []
+        if len(rewards) >= 2:
+            w, h = S(90), r.height
+            box = pygame.Rect(x - w, r.top, w, h)
+            lo, hi = min(rewards), max(rewards)
+            span = (hi - lo) or 1.0
+            pts = [(box.left + i * (w - 1) / (len(rewards) - 1),
+                    box.bottom - S(3) - (v - lo) / span * (h - S(6)))
+                   for i, v in enumerate(rewards)]
+            pygame.draw.aalines(s, GREEN, False, pts)
+            tip = self.font(10).render("reward / update", True, MUTED)
+            s.blit(tip, (box.left, box.bottom + S(2)))
+            x = box.left - S(12)
+        return x
 
     # -- game ----------------------------------------------------------
 
@@ -630,6 +658,12 @@ class Overlay:
         pygame.draw.rect(s, (8, 10, 20), outer.inflate(S(8), S(8)), border_radius=S(16))
         pygame.draw.rect(s, CARD_EDGE, outer, border_radius=S(12))
         s.blit(surf, gr.topleft)
+        if self.learning and self.learning.get("training_now"):
+            band = pygame.Surface((gr.width, self.S(54)), pygame.SRCALPHA)
+            band.fill((10, 12, 24, 215))
+            t = self.font(17, True).render("Learning from what just happened...", True, GREEN)
+            band.blit(t, t.get_rect(center=band.get_rect().center))
+            s.blit(band, (gr.left, gr.top + self.S(16)))
 
         # Location ribbon under the game
         mem = self.env.pyboy.memory
@@ -639,8 +673,10 @@ class Overlay:
         s.blit(t, (gr.left + S(18), y))
         elapsed = int(time.time() - self.start_time)
         saved = "not yet" if self.last_save is None else f"{int(time.time() - self.last_save)}s ago"
+        perf = f"{self.perf_text}  ·  " if self.perf_text else ""
         for text in (f"Watching {elapsed // 3600}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d}"
-                     f"  ·  Autosaved {saved}  ·  S settings  M mute  F fullscreen  Q quit",
+                     f"  ·  {perf}Autosaved {saved}  ·  S settings  M mute  F fullscreen  Q quit",
+                     f"{perf}S settings  M mute  F fullscreen  Q quit",
                      "S settings  M mute  F fullscreen  Q quit"):
             info = self.font(11).render(text, True, MUTED)
             if gr.left + S(34) + t.get_width() + info.get_width() <= gr.right:
@@ -894,8 +930,11 @@ class Overlay:
         card = self._card(w, h)
         owned = count_bits(mem, POKEDEX_OWNED_START, 19)
         money = read_bcd(mem, MONEY_0, 3)
-        rows = [("Pokédex", f"{owned}/151"), ("Money", f"${money:,}"),
-                ("Steps played", f"{self.env.total_steps:,}")]
+        rows = [("Pokédex", f"{owned}/151"), ("Money", f"${money:,}")]
+        if self.learning is not None:
+            rows.append(("Moves learned from", f"{self.learning['learned']:,}"))
+        else:
+            rows.append(("Steps played", f"{self.env.total_steps:,}"))
         for i, (k, v) in enumerate(rows):
             ry = S(10) + i * S(22)
             self._label(card, k, (S(16), ry + S(3)))
