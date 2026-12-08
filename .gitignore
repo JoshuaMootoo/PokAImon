@@ -16,6 +16,9 @@ checkpoints/
 checkpoints_old/
 *.zip
 
+# --- Live run saves (game state + exploration memory) ---
+saves/
+
 # --- TensorBoard logs ---
 logs/
 

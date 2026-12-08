@@ -18,55 +18,54 @@ Walkthrough reference: bulbapedia.bulbagarden.net/wiki/
 """
 
 # ---------------------------------------------------------------------------
-# Map ID constants  (decimal values stored at 0xD35E in WRAM)
+# Map ID constants  (values stored at 0xD35E in WRAM).
+# Taken from pret/pokered constants/map_constants.asm.
 # ---------------------------------------------------------------------------
 
-MAP_PALLET_TOWN      = 0
-MAP_VIRIDIAN_CITY    = 1
-MAP_PEWTER_CITY      = 2
-MAP_CERULEAN_CITY    = 3
-MAP_LAVENDER_TOWN    = 4
-MAP_VERMILION_CITY   = 5
-MAP_CELADON_CITY     = 6
-MAP_FUCHSIA_CITY     = 7
-MAP_CINNABAR_ISLAND  = 8
-MAP_INDIGO_PLATEAU   = 9
-MAP_SAFFRON_CITY     = 10
+MAP_PALLET_TOWN      = 0x00
+MAP_VIRIDIAN_CITY    = 0x01
+MAP_PEWTER_CITY      = 0x02
+MAP_CERULEAN_CITY    = 0x03
+MAP_LAVENDER_TOWN    = 0x04
+MAP_VERMILION_CITY   = 0x05
+MAP_CELADON_CITY     = 0x06
+MAP_FUCHSIA_CITY     = 0x07
+MAP_CINNABAR_ISLAND  = 0x08
+MAP_INDIGO_PLATEAU   = 0x09
+MAP_SAFFRON_CITY     = 0x0A
 
-MAP_ROUTE_1          = 12
-MAP_ROUTE_2          = 13
-MAP_ROUTE_3          = 14
-MAP_ROUTE_4          = 15
-MAP_ROUTE_22         = 33
-MAP_VIRIDIAN_FOREST  = 37
-MAP_MT_MOON_1F       = 38
-MAP_MT_MOON_B1F      = 39
-MAP_MT_MOON_B2F      = 40
-MAP_ROCK_TUNNEL_1F   = 41
-MAP_POKEMON_TOWER_1F = 43
-MAP_SEAFOAM_1F       = 51
-MAP_VICTORY_ROAD_1F  = 57
-MAP_SS_ANNE          = 64   # exterior / corridor maps start here
-MAP_SILPH_CO_1F      = 92
-MAP_POKEMON_MANSION  = 103
-MAP_SAFARI_ZONE      = 107
-
-MAP_VIRIDIAN_GYM     = 113
-MAP_PEWTER_GYM       = 114
-MAP_CERULEAN_GYM     = 115
-MAP_VERMILION_GYM    = 116
-MAP_CELADON_GYM      = 117
-MAP_FUCHSIA_GYM      = 118
-MAP_SAFFRON_GYM      = 119
-MAP_CINNABAR_GYM     = 120
-
-MAP_E4_LORELEI       = 121
-MAP_E4_BRUNO         = 122
-MAP_E4_AGATHA        = 123
-MAP_E4_LANCE         = 124
-MAP_CHAMPION_ROOM    = 125
-MAP_HALL_OF_FAME     = 126
-MAP_OAKS_LAB         = 127
+MAP_ROUTE_1          = 0x0C
+MAP_ROUTE_2          = 0x0D
+MAP_ROUTE_3          = 0x0E
+MAP_ROUTE_4          = 0x0F
+MAP_ROUTE_22         = 0x21
+MAP_OAKS_LAB         = 0x28
+MAP_VIRIDIAN_GYM     = 0x2D
+MAP_VIRIDIAN_FOREST  = 0x33
+MAP_PEWTER_GYM       = 0x36
+MAP_MT_MOON_1F       = 0x3B
+MAP_MT_MOON_B1F      = 0x3C
+MAP_MT_MOON_B2F      = 0x3D
+MAP_CERULEAN_GYM     = 0x41
+MAP_ROCK_TUNNEL_1F   = 0x52
+MAP_VERMILION_GYM    = 0x5C
+MAP_SS_ANNE          = 0x5F   # S.S. Anne 1F
+MAP_VICTORY_ROAD_1F  = 0x6C
+MAP_E4_LANCE         = 0x71
+MAP_HALL_OF_FAME     = 0x76
+MAP_CHAMPION_ROOM    = 0x78
+MAP_CELADON_GYM      = 0x86
+MAP_POKEMON_TOWER_1F = 0x8E
+MAP_FUCHSIA_GYM      = 0x9D
+MAP_POKEMON_MANSION  = 0xA5   # Pokemon Mansion 1F
+MAP_CINNABAR_GYM     = 0xA6
+MAP_SAFFRON_GYM      = 0xB2
+MAP_SILPH_CO_1F      = 0xB5
+MAP_SEAFOAM_1F       = 0xC0
+MAP_SAFARI_ZONE      = 0xD9   # Safari Zone East
+MAP_E4_LORELEI       = 0xF5
+MAP_E4_BRUNO         = 0xF6
+MAP_E4_AGATHA        = 0xF7
 
 # ---------------------------------------------------------------------------
 # Badge bitmasks  (0xD356)
@@ -297,6 +296,18 @@ class GameGuide:
             self._last_rewarded = self.milestone_index
 
         return bonus
+
+    # ------------------------------------------------------------------
+    # Persistence (used by live play to resume where it left off)
+    # ------------------------------------------------------------------
+
+    def state_dict(self) -> dict:
+        return {"milestone_index": self.milestone_index,
+                "last_rewarded": self._last_rewarded}
+
+    def load_state_dict(self, state: dict) -> None:
+        self.milestone_index = int(state.get("milestone_index", 0))
+        self._last_rewarded = int(state.get("last_rewarded", self.milestone_index))
 
     # ------------------------------------------------------------------
     # Observation features (read-only properties)

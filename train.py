@@ -5,6 +5,7 @@ Usage:
     python train.py --resume checkpoints/pokemon_blue_ppo_10000000_steps.zip
     python train.py --envs 4                 # override number of parallel environments
     python train.py --no-render              # disable the live view window
+    python train.py --reset-each-episode     # old behaviour: every episode restarts from init.state
 """
 
 import argparse
@@ -89,7 +90,7 @@ class LiveViewCallback(BaseCallback):
 # Env factory
 # ---------------------------------------------------------------------------
 
-def make_env(rank: int, seed: int = 0):
+def make_env(rank: int, seed: int = 0, continue_on_reset: bool = True):
     def _init():
         set_random_seed(seed + rank)
         return PokemonBlueEnv(
@@ -98,6 +99,9 @@ def make_env(rank: int, seed: int = 0):
             instance_id=rank,
             max_steps=4096,   # longer episodes — agent needs time to reach Pewter City
             frame_skip=16,    # shorter skip → more responsive battle/menu control
+            # Keep playing across episode boundaries instead of jumping back
+            # to Pallet Town every 4096 steps.
+            continue_on_reset=continue_on_reset,
         )
     return _init
 
@@ -114,6 +118,8 @@ def main():
                         help="Number of parallel environments.")
     parser.add_argument("--no-render", action="store_true",
                         help="Disable the live view window.")
+    parser.add_argument("--reset-each-episode", action="store_true",
+                        help="Restart every episode from init.state (old behaviour).")
     args = parser.parse_args()
 
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
@@ -132,7 +138,10 @@ def main():
     if not args.no_render:
         print(f"Live view window: '{WINDOW_TITLE}' (pass --no-render to disable)\n")
 
-    vec_env = SubprocVecEnv([make_env(i) for i in range(n_envs)])
+    vec_env = SubprocVecEnv([
+        make_env(i, continue_on_reset=not args.reset_each_episode)
+        for i in range(n_envs)
+    ])
     vec_env = VecMonitor(vec_env)
 
     if args.resume:

@@ -14,9 +14,9 @@
       "port": null
     },
     {
-      "name": "Evaluate (watch agent play)",
+      "name": "Live stream (watch agent play, resumes saved run)",
       "runtimeExecutable": "python",
-      "runtimeArgs": ["evaluate.py", "--model", "checkpoints/final_model", "--speed", "3"],
+      "runtimeArgs": ["stream.py"],
       "port": null
     }
   ]
