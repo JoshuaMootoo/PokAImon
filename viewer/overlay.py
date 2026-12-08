@@ -1,26 +1,31 @@
 """Single-window live view: the game plus a stream-style dashboard.
 
-Layout (1280x720 canvas, scales with the window):
+Everything is drawn at the window's real resolution (no upscaling of a fixed
+canvas), so text and shapes stay sharp in fullscreen.  Sizes are written in
+"design units" on a 720-unit-tall canvas and multiplied by self.k, the number
+of screen pixels per unit.  The Game Boy screen itself is scaled by a whole
+number with nearest-neighbour so its pixels stay crisp and even.
 
-    +----------------------------------------------------------------+
-    | LIVE  PokAImon                         model chip   run time   |
-    +-------------------------------+--------------------------------+
-    |                               | Milestone + progress bar       |
-    |                               | Badges                         |
-    |   Game Boy screen (4x)        | Party (6 slots, HP bars)       |
-    |   + event toasts              +----------------+---------------+
-    |                               | Map heatmap    | Stats         |
-    |                               |                | Controller    |
-    +-------------------------------+----------------+---------------+
+Wide layout (16:9 and wider)          Narrow layout (16:10, 3:2, 4:3)
++------------+---------------+        +-----------+-----------+
+|            | Milestone     |        |  Game     | Milestone |
+|   Game     | Team          |        +-----------+ Team      |
+|            +-------+-------+        | Map|Stats |           |
+|            | Map   | Stats |        +-----------+-----------+
++------------+-------+-------+
 """
 
+import ctypes
 import math
 import os
+import sys
+import threading
 import time
 
 import cv2
 import numpy as np
 import pygame
+import pygame.gfxdraw
 
 from env.guide import NUM_MILESTONES
 from env.maps import map_name
@@ -29,15 +34,20 @@ from env.memory import (
     POKEDEX_OWNED_START, count_bits, read_bcd, read_party_pokemon,
 )
 from env.species import TYPE_NAMES, species_dex, species_name
+from viewer.settings import ASPECT_RATIOS, save_settings
+from viewer.sprites import SPRITE_SETS, download_set, is_installed, set_dir
 
 # ---------------------------------------------------------------------------
 # Theme
 # ---------------------------------------------------------------------------
-W, H = 1280, 720
 BG_TOP = (12, 16, 30)
 BG_BOTTOM = (22, 28, 48)
 CARD = (27, 33, 56)
 CARD_EDGE = (46, 55, 88)
+SLOT = (34, 41, 68)
+SLOT_EMPTY = (22, 27, 46)
+TILE = (44, 53, 86)
+TRACK = (16, 20, 36)
 TEXT = (234, 238, 250)
 MUTED = (134, 145, 178)
 DIM = (70, 80, 112)
@@ -47,10 +57,13 @@ RED = (255, 90, 95)
 GREEN = (91, 227, 125)
 YELLOW = (255, 210, 80)
 
-GAME_X, GAME_Y, GAME_SCALE = 24, 76, 4
-GAME_W, GAME_H = 160 * GAME_SCALE, 144 * GAME_SCALE
-COL_X = GAME_X + GAME_W + 24
-COL_W = W - COL_X - 24
+DESIGN_H = 720
+MARGIN = 24
+TOP = 76            # y where the game and the column start
+RIBBON = 40         # location line under the game
+COL_MIN = 470       # narrowest the right column may get
+UNDER_MIN = 190     # height kept for the map/stats row under the game (narrow layout)
+GAME_MAX_H = DESIGN_H - TOP - RIBBON - 8
 
 BADGE_INFO = [
     ("Boulder", (170, 170, 182)), ("Cascade", (80, 170, 255)),
@@ -59,21 +72,19 @@ BADGE_INFO = [
     ("Volcano", (255, 100, 70)), ("Earth", (110, 200, 120)),
 ]
 
-MILESTONE_TITLES = {
-    "start": "Setting off from Pallet Town",
-    "mt_moon": "Mt. Moon",
-    "elite_four": "The Elite Four",
-    "hall_of_fame": "Hall of Fame!",
-}
-
-SPRITE_DIR = os.path.join("assets", "sprites", "red-blue")
-
 TYPE_COLORS = {
     "Normal": (168, 168, 120), "Fighting": (192, 48, 40), "Flying": (168, 144, 240),
     "Poison": (160, 64, 160), "Ground": (224, 192, 104), "Rock": (184, 160, 56),
     "Bug": (168, 184, 32), "Ghost": (112, 88, 152), "Fire": (240, 128, 48),
     "Water": (104, 144, 240), "Grass": (120, 200, 80), "Electric": (248, 208, 48),
     "Psychic": (248, 88, 136), "Ice": (152, 216, 216), "Dragon": (112, 56, 248),
+}
+
+MILESTONE_TITLES = {
+    "start": "Setting off from Pallet Town",
+    "mt_moon": "Mt. Moon",
+    "elite_four": "The Elite Four",
+    "hall_of_fame": "Hall of Fame!",
 }
 
 ACTION_LABELS = {"up": "Up", "down": "Down", "left": "Left", "right": "Right",
@@ -86,15 +97,6 @@ def milestone_title(key: str) -> str:
     if key.startswith("badge_"):
         return f"{key[6:].title()} Badge"
     return key.replace("_", " ").title()
-
-
-def pokeball(surf, center, r, color):
-    """Outline Poke Ball, used for empty slots and missing sprites."""
-    x, y = center
-    pygame.draw.circle(surf, color, center, r, width=2)
-    pygame.draw.line(surf, color, (x - r, y), (x + r, y), 2)
-    pygame.draw.circle(surf, CARD, center, r // 3)
-    pygame.draw.circle(surf, color, center, r // 3, width=2)
 
 
 def status_label(status, fainted):
@@ -113,10 +115,6 @@ def status_label(status, fainted):
     return None
 
 
-def _font(size, bold=False):
-    return pygame.font.SysFont("segoeui,helveticaneue,arial,dejavusans", size, bold=bold)
-
-
 def _lerp(a, b, t):
     return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
@@ -129,38 +127,122 @@ def _hp_color(frac):
     return RED
 
 
+def _enable_dpi_awareness():
+    """Stop Windows from bitmap-stretching the window on scaled displays."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Overlay
 # ---------------------------------------------------------------------------
 
 class Overlay:
-    def __init__(self, env, title="PokAImon"):
+    def __init__(self, env, settings, title="PokAImon"):
+        _enable_dpi_awareness()
         pygame.init()
         pygame.display.set_caption(title)
-        self.screen = pygame.display.set_mode((W, H), pygame.SCALED | pygame.RESIZABLE)
         self.env = env
+        self.settings = settings
         self.start_time = time.time()
 
-        self.f_title = _font(22, True)
-        self.f_big = _font(24, True)
-        self.f_med = _font(17, True)
-        self.f_body = _font(15)
-        self.f_small = _font(12, True)
-        self.f_tiny = _font(11)
-
-        self.background = self._make_background()
-        self.panel = None            # right column, rebuilt once per AI step
         self.model_label = "Waiting for a model"
         self.model_flash_until = 0.0
         self.action = None
         self.last_save = None
         self.muted = False
-        self.toasts = []             # [(text, color, created)]
-        self._snapshot = None
+        self.toasts = []                 # [(text, color, created)]
+        self.panel = None
+        self.under = None
+        self.settings_open = False
+        self.settings_row = 0
+        self._settings_hits = []         # [(rect, row, delta)]
+        self._fonts = {}
         self._sprites = {}
+        self._circles = {}
+        self._download = None            # (thread, key)
+        self._download_msgs = []         # filled by the download thread
+
+        self._open_window()
+        self._snapshot = None
         self.snapshot_state()
-        if not os.path.isdir(SPRITE_DIR):
-            self.toast("Tip: run setup_sprites.py to show team sprites", MUTED)
+        if not is_installed(self.settings["sprite_set"]):
+            self.toast("Press S to pick and download a sprite set", MUTED)
+
+    # ------------------------------------------------------------------
+    # Window, scaling and layout
+    # ------------------------------------------------------------------
+
+    def _open_window(self):
+        if self.settings["fullscreen"]:
+            pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+        else:
+            h = int(self.settings.get("window_height", 720))
+            ratio = ASPECT_RATIOS[self.settings["aspect"]] or 16 / 9
+            pygame.display.set_mode((round(h * ratio), h), pygame.RESIZABLE)
+        self._relayout()
+
+    def _relayout(self):
+        self.window = pygame.display.get_surface()
+        win_w, win_h = self.window.get_size()
+        ratio = ASPECT_RATIOS[self.settings["aspect"]]
+        if ratio is None:
+            cw, ch = win_w, win_h
+        elif win_w / win_h > ratio:
+            ch, cw = win_h, round(win_h * ratio)
+        else:
+            cw, ch = win_w, round(win_w / ratio)
+        self.canvas = pygame.Rect((win_w - cw) // 2, (win_h - ch) // 2, cw, ch)
+        self.k = ch / DESIGN_H
+        dw = cw / self.k                               # canvas width in design units
+
+        # Wide: game on the left at up to full height, everything else in the
+        # column.  If that would squeeze the game below ~540 units wide, switch
+        # to narrow: smaller game with the map/stats row underneath it.
+        game_w = min(GAME_MAX_H * 160 / 144, dw - 3 * MARGIN - COL_MIN)
+        self.narrow = game_w < 540
+        if self.narrow:
+            max_h = DESIGN_H - TOP - RIBBON - 10 - UNDER_MIN - MARGIN
+            game_w = min(game_w, max_h * 160 / 144)
+        game_h = game_w * 144 / 160
+        col_x = MARGIN + game_w + MARGIN
+        self.L = {
+            "game_box": (MARGIN, TOP, game_w, game_h),
+            "col": (col_x, TOP, dw - col_x - MARGIN, DESIGN_H - TOP - MARGIN),
+        }
+        if self.narrow:
+            y = self._game_rect().bottom / self.k + RIBBON + 10
+            self.L["under"] = (MARGIN, y, game_w, DESIGN_H - MARGIN - y)
+
+        self._fonts.clear()
+        self._sprites.clear()
+        self._circles.clear()
+        self.background = self._make_background()
+        self.panel = None
+        self.under = None
+
+    def S(self, v):
+        """Design units -> screen pixels."""
+        return int(round(v * self.k))
+
+    def R(self, x, y, w, h):
+        """Design-unit rect -> screen-pixel Rect relative to the canvas."""
+        return pygame.Rect(self.S(x), self.S(y), self.S(w), self.S(h))
+
+    def font(self, size, bold=False):
+        px = max(8, self.S(size))
+        key = (px, bold)
+        if key not in self._fonts:
+            self._fonts[key] = pygame.font.SysFont(
+                "segoeui,helveticaneue,arial,dejavusans", px, bold=bold)
+        return self._fonts[key]
 
     # ------------------------------------------------------------------
     # Public API
@@ -193,9 +275,9 @@ class Overlay:
         }
 
     def set_action(self, action_name: str) -> None:
-        """Call before env.step(): light up the button and refresh the panel."""
+        """Call before env.step(): light up the button and refresh the panels."""
         self.action = action_name
-        self.panel = self._build_panel()
+        self._rebuild_panels()
 
     def on_step(self) -> None:
         """Call after env.step(): pop up toasts for anything that happened."""
@@ -203,42 +285,198 @@ class Overlay:
 
     def draw_frame(self) -> None:
         """Draw one emulator frame plus the overlay.  Call every frame."""
+        self._drain_download_messages()
         if self.panel is None:
-            self.panel = self._build_panel()
-        s = self.screen
-        s.blit(self.background, (0, 0))
-        self._draw_top_bar(s)
-        self._draw_game(s)
-        self._draw_toasts(s)
-        s.blit(self.panel, (COL_X, GAME_Y))
+            self._rebuild_panels()
+        win = self.window
+        win.fill((0, 0, 0))
+        win.blit(self.background, self.canvas.topleft)
+        canvas = win.subsurface(self.canvas)
+        self._draw_top_bar(canvas)
+        self._draw_game(canvas)
+        self._draw_toasts(canvas)
+        canvas.blit(self.panel, self.R(*self.L["col"]).topleft)
+        if self.under is not None:
+            canvas.blit(self.under, self.R(*self.L["under"]).topleft)
+        if self.settings_open:
+            self._draw_settings(canvas)
         pygame.display.flip()
 
     def draw_waiting(self, message: str) -> None:
         self.draw_frame()
-        box = pygame.Surface((GAME_W, 70), pygame.SRCALPHA)
-        pygame.draw.rect(box, (10, 12, 24, 220), box.get_rect(), border_radius=12)
-        txt = self.f_med.render(message, True, TEXT)
+        canvas = self.window.subsurface(self.canvas)
+        gr = self._game_rect()
+        box = pygame.Surface((gr.width, self.S(70)), pygame.SRCALPHA)
+        pygame.draw.rect(box, (10, 12, 24, 220), box.get_rect(), border_radius=self.S(12))
+        txt = self.font(17, True).render(message, True, TEXT)
         box.blit(txt, txt.get_rect(center=box.get_rect().center))
-        self.screen.blit(box, (GAME_X, GAME_Y + GAME_H // 2 - 35))
+        canvas.blit(box, (gr.left, gr.centery - box.get_height() // 2))
         pygame.display.flip()
 
     def poll(self):
-        """Handle window events.  Returns a set of commands: quit, mute, fullscreen."""
+        """Handle window events.  Returns a set of commands: quit, mute."""
         cmds = set()
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 cmds.add("quit")
+            elif ev.type in (pygame.VIDEORESIZE, pygame.WINDOWSIZECHANGED):
+                self._relayout()
+            elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.settings_open:
+                self._settings_click(ev.pos)
             elif ev.type == pygame.KEYDOWN:
-                if ev.key in (pygame.K_q, pygame.K_ESCAPE):
+                if self.settings_open:
+                    self._settings_key(ev.key)
+                elif ev.key in (pygame.K_q, pygame.K_ESCAPE):
                     cmds.add("quit")
                 elif ev.key == pygame.K_m:
                     cmds.add("mute")
                 elif ev.key in (pygame.K_f, pygame.K_F11):
-                    pygame.display.toggle_fullscreen()
+                    self._set_fullscreen(not self.settings["fullscreen"])
+                elif ev.key == pygame.K_s:
+                    self.settings_open = True
+                    self.settings_row = 0
         return cmds
 
     def close(self) -> None:
         pygame.quit()
+
+    # ------------------------------------------------------------------
+    # Settings
+    # ------------------------------------------------------------------
+
+    def _settings_rows(self):
+        key = self.settings["sprite_set"]
+        if self._download and self._download[1] == key:
+            note = ("Downloading...", ACCENT)
+        elif is_installed(key):
+            note = ("Downloaded", GREEN)
+        else:
+            note = ("Not downloaded: press Enter or click here to download", YELLOW)
+        return [
+            ("Aspect ratio", self.settings["aspect"], None),
+            ("Pokémon sprites", SPRITE_SETS[key][1], note),
+            ("Fullscreen", "On" if self.settings["fullscreen"] else "Off", None),
+        ]
+
+    def _settings_key(self, key):
+        if key in (pygame.K_s, pygame.K_ESCAPE):
+            self.settings_open = False
+        elif key == pygame.K_UP:
+            self.settings_row = (self.settings_row - 1) % 3
+        elif key == pygame.K_DOWN:
+            self.settings_row = (self.settings_row + 1) % 3
+        elif key == pygame.K_LEFT:
+            self._change_setting(self.settings_row, -1)
+        elif key == pygame.K_RIGHT:
+            self._change_setting(self.settings_row, 1)
+        elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            if self.settings_row == 1:
+                self._start_download(self.settings["sprite_set"])
+            else:
+                self._change_setting(self.settings_row, 1)
+
+    def _settings_click(self, pos):
+        x, y = pos[0] - self.canvas.left, pos[1] - self.canvas.top
+        for rect, row, delta in self._settings_hits:
+            if rect.collidepoint(x, y):
+                self.settings_row = row
+                if delta == "download":
+                    self._start_download(self.settings["sprite_set"])
+                else:
+                    self._change_setting(row, delta)
+                return
+
+    def _change_setting(self, row, delta):
+        if row == 0:
+            options = list(ASPECT_RATIOS)
+            i = (options.index(self.settings["aspect"]) + delta) % len(options)
+            self.settings["aspect"] = options[i]
+            ratio = ASPECT_RATIOS[options[i]]
+            if ratio and not self.settings["fullscreen"]:
+                h = self.window.get_height()
+                pygame.display.set_mode((round(h * ratio), h), pygame.RESIZABLE)
+            self._relayout()
+        elif row == 1:
+            options = list(SPRITE_SETS)
+            i = (options.index(self.settings["sprite_set"]) + delta) % len(options)
+            self.settings["sprite_set"] = options[i]
+            self._sprites.clear()
+            self.panel = None
+        elif row == 2:
+            self._set_fullscreen(not self.settings["fullscreen"])
+            return
+        save_settings(self.settings)
+
+    def _set_fullscreen(self, on):
+        if on:
+            self.settings["window_height"] = self.window.get_height()
+        self.settings["fullscreen"] = on
+        save_settings(self.settings)
+        self._open_window()
+
+    def _start_download(self, key):
+        if self._download or is_installed(key):
+            return
+
+        def run():
+            try:
+                n = download_set(key, log=print)
+                self._download_msgs.append((f"{SPRITE_SETS[key][1]} sprites ready ({n})", GREEN))
+            except Exception as e:
+                self._download_msgs.append((f"Sprite download failed: {e}", RED))
+            self._download = None
+
+        t = threading.Thread(target=run, daemon=True)
+        self._download = (t, key)
+        t.start()
+
+    def _drain_download_messages(self):
+        while self._download_msgs:
+            text, color = self._download_msgs.pop(0)
+            self.toast(text, color)
+            self._sprites.clear()
+            self.panel = None
+
+    def _draw_settings(self, canvas):
+        S = self.S
+        shade = pygame.Surface(canvas.get_size(), pygame.SRCALPHA)
+        shade.fill((5, 7, 14, 170))
+        canvas.blit(shade, (0, 0))
+        w, h = 600, 300
+        x = (canvas.get_width() / self.k - w) / 2
+        y = (DESIGN_H - h) / 2
+        box = self.R(x, y, w, h)
+        pygame.draw.rect(canvas, CARD, box, border_radius=S(16))
+        pygame.draw.rect(canvas, CARD_EDGE, box, width=max(1, S(1)), border_radius=S(16))
+        canvas.blit(self.font(22, True).render("Settings", True, TEXT), (box.left + S(24), box.top + S(18)))
+        self._settings_hits = []
+        for i, (label, value, note) in enumerate(self._settings_rows()):
+            row = self.R(x + 16, y + 66 + i * 62, w - 32, 54)
+            if i == self.settings_row:
+                pygame.draw.rect(canvas, SLOT, row, border_radius=S(10))
+            lab = self.font(15, True).render(label, True, TEXT if i == self.settings_row else MUTED)
+            canvas.blit(lab, (row.left + S(14), row.top + (S(8) if note else (row.height - lab.get_height()) // 2)))
+            if note:
+                canvas.blit(self.font(12).render(note[0], True, note[1]),
+                            (row.left + S(14), row.top + S(30)))
+                if note[1] == YELLOW:
+                    self._settings_hits.append((pygame.Rect(row.left, row.top, row.width // 2, row.height), i, "download"))
+            # < value >
+            val = self.font(16, True).render(value, True, TEXT)
+            arrow = S(7)
+            rx = row.right - S(14) - arrow
+            lx = rx - S(16) - val.get_width() - S(16)
+            cy = row.centery
+            for ax, d in ((lx, -1), (rx, 1)):
+                pts = [(ax - d * arrow // 2, cy - arrow), (ax + d * arrow, cy), (ax - d * arrow // 2, cy + arrow)]
+                pygame.gfxdraw.aapolygon(canvas, pts, ACCENT)
+                pygame.gfxdraw.filled_polygon(canvas, pts, ACCENT)
+                self._settings_hits.append((pygame.Rect(ax - S(16), cy - S(16), S(32), S(32)), i, d))
+            canvas.blit(val, (lx + S(16), cy - val.get_height() // 2))
+        hint = self.font(12).render(
+            "Up/Down choose   Left/Right change   Enter download sprites   S or Esc close",
+            True, MUTED)
+        canvas.blit(hint, hint.get_rect(midbottom=(box.centerx, box.bottom - S(16))))
 
     # ------------------------------------------------------------------
     # Events
@@ -287,25 +525,25 @@ class Overlay:
     # ------------------------------------------------------------------
 
     def _make_background(self):
-        bg = pygame.Surface((W, H))
-        for y in range(H):
-            pygame.draw.line(bg, _lerp(BG_TOP, BG_BOTTOM, y / H), (0, y), (W, y))
+        bg = pygame.Surface(self.canvas.size)
+        h = max(1, self.canvas.height)
+        for y in range(h):
+            pygame.draw.line(bg, _lerp(BG_TOP, BG_BOTTOM, y / h), (0, y), (self.canvas.width, y))
         return bg
 
-    @staticmethod
-    def _card(w, h):
+    def _card(self, w, h):
         surf = pygame.Surface((w, h), pygame.SRCALPHA)
-        pygame.draw.rect(surf, CARD, surf.get_rect(), border_radius=14)
-        pygame.draw.rect(surf, CARD_EDGE, surf.get_rect(), width=1, border_radius=14)
+        rad = self.S(14)
+        pygame.draw.rect(surf, CARD, surf.get_rect(), border_radius=rad)
+        pygame.draw.rect(surf, CARD_EDGE, surf.get_rect(), width=max(1, self.S(1)), border_radius=rad)
         return surf
 
     def _label(self, surf, text, pos, color=MUTED):
-        surf.blit(self.f_small.render(text.upper(), True, color), pos)
+        surf.blit(self.font(12, True).render(text.upper(), True, color), pos)
 
-    def _chip(self, surf, text, x, y, fg, bg, font=None, right=False):
-        font = font or self.f_small
-        t = font.render(text, True, fg)
-        r = pygame.Rect(0, 0, t.get_width() + 22, t.get_height() + 10)
+    def _chip(self, surf, text, x, y, fg, bg, size=12, right=False, bold=True):
+        t = self.font(size, bold).render(text, True, fg)
+        r = pygame.Rect(0, 0, t.get_width() + self.S(20), t.get_height() + self.S(6))
         if right:
             r.topright = (x, y)
         else:
@@ -314,221 +552,312 @@ class Overlay:
         surf.blit(t, t.get_rect(center=r.center))
         return r
 
+    def _circle(self, surf, color, center, r, width=0):
+        """Anti-aliased circle: drawn 4x larger once, smoothed down, then cached."""
+        x, y, r = int(center[0]), int(center[1]), int(r)
+        if r <= 0:
+            return
+        key = (tuple(color), r, width)
+        img = self._circles.get(key)
+        if img is None:
+            ss = 4
+            size = (2 * r + 2) * ss
+            big = pygame.Surface((size, size), pygame.SRCALPHA)
+            pygame.draw.circle(big, color, (size // 2, size // 2), r * ss, width * ss)
+            img = pygame.transform.smoothscale(big, (2 * r + 2, 2 * r + 2))
+            self._circles[key] = img
+        surf.blit(img, (x - r - 1, y - r - 1))
+
+    @staticmethod
+    def _bar(surf, rect, frac, color):
+        rad = rect.height // 2
+        pygame.draw.rect(surf, TRACK, rect, border_radius=rad)
+        fill = rect.copy()
+        fill.width = int(rect.width * max(0.0, min(frac, 1.0)))
+        if 0 < fill.width < rect.height:
+            fill.width = rect.height
+        if fill.width:
+            pygame.draw.rect(surf, color, fill, border_radius=rad)
+
+    def _pokeball(self, surf, center, r, color, hole=SLOT_EMPTY):
+        x, y = center
+        w = max(2, self.S(2))
+        self._circle(surf, color, center, r, width=w)
+        pygame.draw.line(surf, color, (x - r, y), (x + r, y), w)
+        self._circle(surf, hole, center, r // 3)
+        self._circle(surf, color, center, r // 3, width=w)
+
     # -- top bar -------------------------------------------------------
 
     def _draw_top_bar(self, s):
+        S = self.S
         pulse = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(time.time() * 4))
-        live = self._chip(s, "LIVE", 24, 20, TEXT, _lerp((90, 20, 30), RED, pulse), self.f_small)
-        title = self.f_title.render("PokAImon", True, TEXT)
-        s.blit(title, (live.right + 14, 16))
-        sub = self.f_body.render("AI plays Pokémon Blue", True, MUTED)
-        s.blit(sub, (live.right + 14 + title.get_width() + 12, 22))
+        live = self._chip(s, "LIVE", S(24), S(22), TEXT, _lerp((90, 20, 30), RED, pulse))
+        title = self.font(22, True).render("PokAImon", True, TEXT)
+        s.blit(title, (live.right + S(14), live.centery - title.get_height() // 2))
+        sub = self.font(15).render("AI plays Pokémon Blue", True, MUTED)
+        s.blit(sub, (live.right + S(26) + title.get_width(), live.centery - sub.get_height() // 2))
 
-        mem = self.env.pyboy.memory
-        x = W - 24
+        x = s.get_width() - S(24)
         flash = time.time() < self.model_flash_until
-        r = self._chip(s, self.model_label, x, 20, (10, 14, 26) if flash else TEXT,
+        r = self._chip(s, self.model_label, x, S(22), (10, 14, 26) if flash else TEXT,
                        ACCENT if flash else CARD_EDGE, right=True)
-        x = r.left - 10
-        if mem[BATTLE_FLAG]:
-            r = self._chip(s, "IN BATTLE", x, 20, TEXT, RED, right=True)
-            x = r.left - 10
+        x = r.left - S(10)
+        if self.env.pyboy.memory[BATTLE_FLAG]:
+            r = self._chip(s, "IN BATTLE", x, S(22), TEXT, RED, right=True)
+            x = r.left - S(10)
         if self.muted:
-            r = self._chip(s, "MUTED (M)", x, 20, TEXT, DIM, right=True)
-            x = r.left - 10
+            self._chip(s, "MUTED (M)", x, S(22), TEXT, DIM, right=True)
 
     # -- game ----------------------------------------------------------
 
+    def _game_rect(self):
+        """Screen rect of the game: a whole-number multiple of 160x144 when it fits."""
+        box = self.R(*self.L["game_box"])
+        scale = min(box.width / 160, box.height / 144)
+        if scale >= 1 and int(scale) / scale >= 0.85:
+            scale = int(scale)          # whole-number scale: perfectly even pixels
+        w, h = int(160 * scale), int(144 * scale)
+        return pygame.Rect(box.left + (box.width - w) // 2, box.top + (box.height - h) // 2, w, h)
+
     def _draw_game(self, s):
+        S = self.S
+        gr = self._game_rect()
         frame = np.ascontiguousarray(self.env.pyboy.screen.ndarray[:, :, :3])
         surf = pygame.image.frombuffer(frame.tobytes(), (160, 144), "RGB")
-        surf = pygame.transform.scale(surf, (GAME_W, GAME_H))
-        outer = pygame.Rect(GAME_X - 6, GAME_Y - 6, GAME_W + 12, GAME_H + 12)
-        pygame.draw.rect(s, (8, 10, 20), outer.inflate(8, 8), border_radius=16)
-        pygame.draw.rect(s, CARD_EDGE, outer, border_radius=12)
-        s.blit(surf, (GAME_X, GAME_Y))
+        surf = pygame.transform.scale(surf, gr.size)          # nearest-neighbour
+        outer = gr.inflate(S(12), S(12))
+        pygame.draw.rect(s, (8, 10, 20), outer.inflate(S(8), S(8)), border_radius=S(16))
+        pygame.draw.rect(s, CARD_EDGE, outer, border_radius=S(12))
+        s.blit(surf, gr.topleft)
 
         # Location ribbon under the game
         mem = self.env.pyboy.memory
-        loc = f"{map_name(mem[MAP_ID])}"
-        t = self.f_med.render(loc, True, TEXT)
-        y = GAME_Y + GAME_H + 14
-        pygame.draw.circle(s, ACCENT, (GAME_X + 8, y + t.get_height() // 2), 5)
-        s.blit(t, (GAME_X + 22, y))
+        t = self.font(17, True).render(map_name(mem[MAP_ID]), True, TEXT)
+        y = outer.bottom + S(10)
+        self._circle(s, ACCENT, (gr.left + S(6), y + t.get_height() // 2), S(5))
+        s.blit(t, (gr.left + S(18), y))
         elapsed = int(time.time() - self.start_time)
         saved = "not yet" if self.last_save is None else f"{int(time.time() - self.last_save)}s ago"
-        info = self.f_tiny.render(
-            f"Watching for {elapsed // 3600}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d}"
-            f"   ·   Autosaved {saved}   ·   M mute  F fullscreen  Q save & quit",
-            True, MUTED)
-        s.blit(info, (GAME_X + GAME_W - info.get_width(), y + 4))
+        for text in (f"Watching {elapsed // 3600}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d}"
+                     f"  ·  Autosaved {saved}  ·  S settings  M mute  F fullscreen  Q quit",
+                     "S settings  M mute  F fullscreen  Q quit"):
+            info = self.font(11).render(text, True, MUTED)
+            if gr.left + S(34) + t.get_width() + info.get_width() <= gr.right:
+                s.blit(info, (gr.right - info.get_width(), y + (t.get_height() - info.get_height()) // 2))
+                break
 
     def _draw_toasts(self, s):
+        S = self.S
         now = time.time()
         self.toasts = [t for t in self.toasts if now - t[2] < 7.0]
-        y = GAME_Y + GAME_H - 16
+        gr = self._game_rect()
+        y = gr.bottom - S(16)
         for text, color, created in reversed(self.toasts):
             age = now - created
             alpha = 255 if age < 5.5 else int(255 * (7.0 - age) / 1.5)
             slide = max(0.0, 1.0 - age / 0.25)
-            t = self.f_med.render(text, True, TEXT)
-            w, h = t.get_width() + 34, t.get_height() + 14
+            t = self.font(17, True).render(text, True, TEXT)
+            w, h = t.get_width() + S(34), t.get_height() + S(14)
             box = pygame.Surface((w, h), pygame.SRCALPHA)
-            pygame.draw.rect(box, (10, 12, 24, 225), box.get_rect(), border_radius=10)
-            pygame.draw.rect(box, color, pygame.Rect(0, 0, 6, h), border_radius=3)
-            box.blit(t, (20, 7))
+            pygame.draw.rect(box, (10, 12, 24, 225), box.get_rect(), border_radius=S(10))
+            pygame.draw.rect(box, color, pygame.Rect(0, 0, S(6), h), border_radius=S(3))
+            box.blit(t, (S(20), S(7)))
             box.set_alpha(alpha)
-            y -= h + 8
-            s.blit(box, (GAME_X + 16 - int(slide * 40), y))
+            y -= h + S(8)
+            s.blit(box, (gr.left + S(16) - int(slide * S(40)), y))
 
-    # -- right column --------------------------------------------------
+    # -- panels --------------------------------------------------------
 
-    def _build_panel(self):
-        panel = pygame.Surface((COL_W, GAME_H + 40), pygame.SRCALPHA)
-        y = 0
-        y = self._progress_card(panel, y) + 12
-        y = self._party_card(panel, y) + 12
-        bottom_h = panel.get_height() - y
-        half = (COL_W - 12) // 2
-        self._map_card(panel, 0, y, half, bottom_h)
-        self._stats_card(panel, half + 12, y, COL_W - half - 12, bottom_h)
-        return panel
+    def _rebuild_panels(self):
+        S = self.S
+        _x, _y, cw, ch = self.L["col"]
+        panel = pygame.Surface((S(cw), S(ch)), pygame.SRCALPHA)
+        y = self._progress_card(panel, 0) + S(12)
+        if self.narrow:
+            self._party_card(panel, y, panel.get_height() - y)
+            _ux, _uy, uw, uh = self.L["under"]
+            under = pygame.Surface((S(uw), S(uh)), pygame.SRCALPHA)
+            self._bottom_row(under, 0, S(uh))
+            self.under = under
+        else:
+            party_h = min(S(300), panel.get_height() - y - S(150))
+            y = self._party_card(panel, y, party_h) + S(12)
+            self._bottom_row(panel, y, panel.get_height() - y)
+            self.under = None
+        self.panel = panel
+
+    def _bottom_row(self, surf, y, h):
+        S = self.S
+        w = surf.get_width()
+        half = (w - S(12)) // 2
+        self._map_card(surf, 0, y, half, h)
+        self._stats_card(surf, half + S(12), y, w - half - S(12), h)
 
     def _progress_card(self, panel, y):
         """Milestone, where the guide points next, progress bar and badges."""
+        S = self.S
         g = self.env.guide
         bits = self.env.pyboy.memory[BADGES]
-        card = self._card(COL_W, 150)
-        self._label(card, f"Milestone {g.milestone_index} of {NUM_MILESTONES - 1}", (18, 12))
-        card.blit(self.f_big.render(milestone_title(g.milestone_name), True, TEXT), (18, 28))
-        nxt = self.f_body.render(f"Heading for  {map_name(g.target_map_id)}", True, ACCENT)
-        card.blit(nxt, (18, 58))
-        # progress bar with a notch per milestone
-        bar = pygame.Rect(18, 84, COL_W - 36, 8)
-        pygame.draw.rect(card, (16, 20, 36), bar, border_radius=4)
-        fill = bar.copy()
-        fill.width = max(8, int(bar.width * g.progress))
-        pygame.draw.rect(card, GOLD, fill, border_radius=4)
+        W = panel.get_width()
+        card = self._card(W, S(150))
+        self._label(card, f"Milestone {g.milestone_index} of {NUM_MILESTONES - 1}", (S(18), S(12)))
+        card.blit(self.font(24, True).render(milestone_title(g.milestone_name), True, TEXT), (S(18), S(27)))
+        card.blit(self.font(15).render(f"Heading for  {map_name(g.target_map_id)}", True, ACCENT),
+                  (S(18), S(58)))
+        bar = pygame.Rect(S(18), S(84), W - S(36), max(4, S(8)))
+        self._bar(card, bar, max(g.progress, 0.01), GOLD)
         for i in range(1, NUM_MILESTONES - 1):
             x = bar.left + int(bar.width * i / (NUM_MILESTONES - 1))
-            pygame.draw.line(card, CARD, (x, bar.top), (x, bar.bottom - 1))
-        # badges
-        slot = (COL_W - 36) / 8
+            pygame.draw.line(card, CARD, (x, bar.top), (x, bar.bottom - 1), max(1, S(1)))
+        slot = (W - S(36)) / 8
         for i, (name, color) in enumerate(BADGE_INFO):
-            cx, cy = int(18 + slot * i + slot / 2), 114
+            cx, cy = int(S(18) + slot * i + slot / 2), S(113)
             if bits & (1 << i):
-                pygame.draw.circle(card, _lerp(color, (255, 255, 255), 0.35), (cx, cy), 12)
-                pygame.draw.circle(card, color, (cx, cy), 10)
-                pygame.draw.circle(card, (255, 255, 255), (cx - 4, cy - 4), 2)
+                self._circle(card, _lerp(color, (255, 255, 255), 0.35), (cx, cy), S(12))
+                self._circle(card, color, (cx, cy), S(10))
+                self._circle(card, (255, 255, 255), (cx - S(4), cy - S(4)), max(1, S(2)))
                 fg = TEXT
             else:
-                pygame.draw.circle(card, (18, 22, 40), (cx, cy), 11)
-                pygame.draw.circle(card, DIM, (cx, cy), 11, width=2)
+                self._circle(card, (18, 22, 40), (cx, cy), S(11))
+                self._circle(card, DIM, (cx, cy), S(11), width=max(1, S(2)))
                 fg = DIM
-            t = self.f_tiny.render(name, True, fg)
-            card.blit(t, t.get_rect(center=(cx, cy + 22)))
+            t = self.font(11).render(name, True, fg)
+            card.blit(t, t.get_rect(center=(cx, cy + S(23))))
         panel.blit(card, (0, y))
         return y + card.get_height()
 
-    def _sprite(self, species):
-        """64x64 sprite surface for an internal species index, or None."""
-        dex = species_dex(species)
-        if dex is None:
-            return None
-        if dex not in self._sprites:
-            surf = None
-            path = os.path.join(SPRITE_DIR, f"{dex}.png")
-            if os.path.exists(path):
-                try:
-                    img = pygame.image.load(path).convert_alpha()
-                    w, h = img.get_size()
-                    canvas = pygame.Surface((56, 56), pygame.SRCALPHA)
-                    canvas.blit(img, ((56 - w) // 2, 56 - h))   # bottom-centred like in game
-                    surf = pygame.transform.scale(canvas, (64, 64))
-                except pygame.error:
-                    surf = None
-            self._sprites[dex] = surf
-        return self._sprites[dex]
-
-    def _party_card(self, panel, y):
+    def _party_card(self, panel, y, h):
+        S = self.S
         mem = self.env.pyboy.memory
         count = min(mem[PARTY_COUNT], 6)
-        card = self._card(COL_W, 290)
-        self._label(card, f"Team  {count}/6", (18, 12))
-        sw, sh = (COL_W - 36 - 10) // 2, 80
+        W = panel.get_width()
+        card = self._card(W, h)
+        self._label(card, f"Team  {count}/6", (S(18), S(12)))
+        cols = 3 if W >= S(820) else 2
+        rows = 6 // cols
+        gap, top, pad = S(8), S(32), S(14)
+        sw = (W - 2 * pad - (cols - 1) * gap) // cols
+        sh = (h - top - pad - (rows - 1) * gap) // rows
         for i in range(6):
-            sx = 18 + (i % 2) * (sw + 10)
-            sy = 32 + (i // 2) * (sh + 4)
-            r = pygame.Rect(sx, sy, sw, sh)
+            r = pygame.Rect(pad + (i % cols) * (sw + gap), top + (i // cols) * (sh + gap), sw, sh)
             if i >= count:
-                pygame.draw.rect(card, (22, 27, 46), r, border_radius=12)
-                pokeball(card, r.center, 14, DIM)
+                pygame.draw.rect(card, SLOT_EMPTY, r, border_radius=S(12))
+                self._pokeball(card, r.center, min(S(14), sh // 4), DIM)
                 continue
             self._party_slot(card, r, read_party_pokemon(mem, i), lead=(i == 0))
         panel.blit(card, (0, y))
         return y + card.get_height()
 
+    def _sprite(self, species, size, fainted):
+        """Sprite trimmed to its visible pixels and fitted into size x size."""
+        dex = species_dex(species)
+        if dex is None or size <= 0:
+            return None
+        key = (self.settings["sprite_set"], dex, size, fainted)
+        if key in self._sprites:
+            return self._sprites[key]
+        surf = None
+        path = os.path.join(set_dir(self.settings["sprite_set"]), f"{dex}.png")
+        if os.path.exists(path):
+            try:
+                img = pygame.image.load(path).convert_alpha()
+                bbox = img.get_bounding_rect()
+                if bbox.width and bbox.height:
+                    img = img.subsurface(bbox).copy()
+                    fit = size / max(bbox.width, bbox.height)
+                    w, h = max(1, round(bbox.width * fit)), max(1, round(bbox.height * fit))
+                    if fit > 1:
+                        # Blow up crisply by a whole number first, then ease into the
+                        # exact size, so pixel art stays sharp without uneven pixels.
+                        n = math.ceil(fit)
+                        img = pygame.transform.scale(img, (bbox.width * n, bbox.height * n))
+                    surf = pygame.transform.smoothscale(img, (w, h))
+                    if fainted:
+                        surf = pygame.transform.grayscale(surf)
+                        surf.set_alpha(110)
+            except pygame.error:
+                surf = None
+        self._sprites[key] = surf
+        return surf
+
     def _party_slot(self, card, r, mon, lead):
+        S = self.S
         fainted = mon["cur_hp"] == 0
-        pygame.draw.rect(card, (34, 41, 68), r, border_radius=12)
+        pygame.draw.rect(card, SLOT, r, border_radius=S(12))
         if lead:
-            pygame.draw.rect(card, _lerp(CARD_EDGE, ACCENT, 0.5), r, width=1, border_radius=12)
+            pygame.draw.rect(card, _lerp(CARD_EDGE, ACCENT, 0.5), r, width=max(1, S(1)), border_radius=S(12))
 
-        # sprite on a soft circle
-        spot = (r.left + 40, r.centery)
-        pygame.draw.circle(card, (44, 53, 86), spot, 32)
-        sprite = self._sprite(mon["species"])
+        # Portrait tile: the sprite is trimmed to its visible pixels and centred.
+        inset = S(7)
+        side = min(r.height - 2 * inset, int(r.width * 0.34))
+        tile = pygame.Rect(r.left + inset, r.centery - side // 2, side, side)
+        pygame.draw.rect(card, TILE, tile, border_radius=S(10))
+        sprite = self._sprite(mon["species"], int(side * 0.86), fainted)
         if sprite is not None:
-            if fainted:
-                sprite = pygame.transform.grayscale(sprite)
-                sprite.set_alpha(110)
-            card.blit(sprite, sprite.get_rect(center=spot))
+            card.blit(sprite, sprite.get_rect(center=tile.center))
         else:
-            pokeball(card, spot, 18, MUTED)
+            self._pokeball(card, tile.center, side // 4, MUTED, hole=TILE)
 
-        x = r.left + 80
-        right = r.right - 12
-        name = self.f_med.render(species_name(mon["species"]), True, MUTED if fainted else TEXT)
-        card.blit(name, (x, r.top + 6))
-        lv = self.f_small.render(f"Lv {mon['level']}", True, GOLD)
-        card.blit(lv, (right - lv.get_width(), r.top + 10))
+        x = tile.right + S(12)
+        right = r.right - S(12)
+        lv = self.font(12, True).render(f"Lv {mon['level']}", True, GOLD)
+        name_color = MUTED if fainted else TEXT
+        for size in (17, 15, 13):
+            name = self.font(size, True).render(species_name(mon["species"]), True, name_color)
+            if x + name.get_width() + S(6) <= right - lv.get_width():
+                break
+        hp = self.font(11).render(f"{mon['cur_hp']}/{mon['max_hp']}", True, MUTED)
+        chip_h = self.font(11).get_height() + S(6)
+        block = name.get_height() + S(4) + chip_h + S(8) + max(S(7), hp.get_height())
+        y0 = r.top + max(S(4), (r.height - block) // 2)
+        card.blit(name, (x, y0))
+        lv_x = right - lv.get_width()
+        card.blit(lv, (lv_x, y0 + (name.get_height() - lv.get_height()) // 2))
+        status = status_label(mon["status"], fainted)
+        status_w = self.font(11, True).size(status[0])[0] + S(20) if status else 0
+        if status:
+            sx = lv_x - S(8) - status_w
+            if sx > x + name.get_width() + S(6):     # room on the name row
+                self._chip(card, status[0], sx, y0 + (name.get_height() - chip_h) // 2,
+                           (10, 12, 24), status[1], size=11)
+                status = None                        # placed
 
         # type chips + status
+        chip_y = y0 + name.get_height() + S(4)
         cx = x
         types = []
         for t in mon["types"]:
             tn = TYPE_NAMES.get(t)
             if tn and tn not in types:
                 types.append(tn)
+        reserve = status_w + S(5) if status else 0  # keep room for the status chip
         for tn in types:
-            chip = self._chip(card, tn.upper(), cx, r.top + 31, TEXT,
-                              _lerp(TYPE_COLORS[tn], (30, 30, 40), 0.25), self.f_tiny)
-            cx = chip.right + 5
-        status = status_label(mon["status"], fainted)
+            if cx + self.font(11).size(tn.upper())[0] + S(20) + reserve > right:
+                break
+            chip = self._chip(card, tn.upper(), cx, chip_y, TEXT,
+                              _lerp(TYPE_COLORS[tn], (30, 30, 40), 0.25), size=11, bold=False)
+            cx = chip.right + S(5)
         if status:
-            text, color = status
-            self._chip(card, text, cx + 4, r.top + 31, (10, 12, 24), color, self.f_tiny)
+            self._chip(card, status[0], cx, chip_y, (10, 12, 24), status[1], size=11)
 
         # HP bar
         frac = mon["cur_hp"] / mon["max_hp"] if mon["max_hp"] else 0.0
-        hp = self.f_tiny.render(f"{mon['cur_hp']}/{mon['max_hp']}", True, MUTED)
-        bar = pygame.Rect(x, r.bottom - 15, right - x - hp.get_width() - 8, 7)
-        pygame.draw.rect(card, (16, 20, 36), bar, border_radius=4)
-        fill = bar.copy()
-        fill.width = int(bar.width * max(0.0, min(frac, 1.0)))
-        if fill.width:
-            pygame.draw.rect(card, _hp_color(frac), fill, border_radius=4)
-        card.blit(hp, (right - hp.get_width(), bar.centery - hp.get_height() // 2))
+        hp_y = chip_y + chip_h + S(8) + max(S(7), hp.get_height()) // 2
+        bar = pygame.Rect(x, hp_y - max(3, S(7)) // 2, right - x - hp.get_width() - S(8), max(3, S(7)))
+        self._bar(card, bar, frac, _hp_color(frac))
+        card.blit(hp, (right - hp.get_width(), hp_y - hp.get_height() // 2))
 
     def _map_card(self, panel, x, y, w, h):
+        S = self.S
         mem = self.env.pyboy.memory
         card = self._card(w, h)
         cur = mem[MAP_ID]
-        self._label(card, "Explored here", (16, 12))
+        self._label(card, "Explored here", (S(16), S(12)))
         tiles = {(tx, ty): c for (m, tx, ty), c in self.env.tile_visit_count.items() if m == cur}
-        area = pygame.Rect(16, 32, w - 32, h - 66)
-        pygame.draw.rect(card, (14, 18, 32), area, border_radius=8)
-        if tiles:
+        area = pygame.Rect(S(16), S(32), w - S(32), h - S(64))
+        pygame.draw.rect(card, (14, 18, 32), area, border_radius=S(8))
+        if tiles and area.width > 8 and area.height > 8:
             xs = [p[0] for p in tiles]
             ys = [p[1] for p in tiles]
             mx, my = min(xs), min(ys)
@@ -541,25 +870,26 @@ class Overlay:
             norm = (grid / grid.max() * 200 + 55).astype(np.uint8)
             rgb = cv2.cvtColor(cv2.applyColorMap(norm, cv2.COLORMAP_PLASMA), cv2.COLOR_BGR2RGB)
             rgb[~visited] = (14, 18, 32)
-            scale = min((area.width - 8) / gw, (area.height - 8) / gh, 14)
+            scale = max(1, min((area.width - S(8)) // gw, (area.height - S(8)) // gh, S(14)))
             img = pygame.image.frombuffer(np.ascontiguousarray(rgb).tobytes(), (gw, gh), "RGB")
-            img = pygame.transform.scale(img, (max(1, int(gw * scale)), max(1, int(gh * scale))))
+            img = pygame.transform.scale(img, (gw * scale, gh * scale))
             ox = area.centerx - img.get_width() // 2
             oy = area.centery - img.get_height() // 2
             card.blit(img, (ox, oy))
             px, py = mem[PLAYER_X], mem[PLAYER_Y]
             if mx <= px < mx + gw and my <= py < my + gh:
-                c = (int(ox + (px - mx + 0.5) * scale), int(oy + (py - my + 0.5) * scale))
-                rad = max(3, min(int(scale / 2) + 2, 7))
-                pygame.draw.circle(card, (10, 12, 24), c, rad + 2)
-                pygame.draw.circle(card, (255, 255, 255), c, rad)
-        foot = self.f_tiny.render(
+                c = (ox + (px - mx) * scale + scale // 2, oy + (py - my) * scale + scale // 2)
+                rad = max(S(3), min(scale // 2 + S(2), S(7)))
+                self._circle(card, (10, 12, 24), c, rad + S(2))
+                self._circle(card, (255, 255, 255), c, rad)
+        foot = self.font(11).render(
             f"{len(self.env.tile_visit_count):,} tiles  ·  {len(self.env.visited_maps)} areas visited",
             True, MUTED)
-        card.blit(foot, (16, h - 26))
+        card.blit(foot, (S(16), h - S(24)))
         panel.blit(card, (x, y))
 
     def _stats_card(self, panel, x, y, w, h):
+        S = self.S
         mem = self.env.pyboy.memory
         card = self._card(w, h)
         owned = count_bits(mem, POKEDEX_OWNED_START, 19)
@@ -567,38 +897,41 @@ class Overlay:
         rows = [("Pokédex", f"{owned}/151"), ("Money", f"${money:,}"),
                 ("Steps played", f"{self.env.total_steps:,}")]
         for i, (k, v) in enumerate(rows):
-            ry = 10 + i * 22
-            self._label(card, k, (16, ry + 3))
-            t = self.f_med.render(v, True, TEXT)
-            card.blit(t, (w - 16 - t.get_width(), ry))
-        self._controller(card, pygame.Rect(16, 80, w - 32, h - 90))
+            ry = S(10) + i * S(22)
+            self._label(card, k, (S(16), ry + S(3)))
+            t = self.font(17, True).render(v, True, TEXT)
+            card.blit(t, (w - S(16) - t.get_width(), ry))
+        ctrl = pygame.Rect(S(16), S(80), w - S(32), h - S(90))
+        if ctrl.height > S(50):
+            self._controller(card, ctrl)
         panel.blit(card, (x, y))
 
     def _controller(self, card, area):
-        pygame.draw.rect(card, (36, 42, 70), area, border_radius=18)
+        S = self.S
+        pygame.draw.rect(card, (36, 42, 70), area, border_radius=S(18))
         on = self.action
 
         def col(btn):
             return ACCENT if on == btn else (70, 80, 115)
 
         # D-pad
-        cx, cy, a = area.left + 46, area.centery - 6, 13
-        pygame.draw.rect(card, (20, 24, 40), (cx - a * 3 // 2 - 2, cy - a // 2 - 2, a * 3 + 4, a + 4), border_radius=4)
-        pygame.draw.rect(card, (20, 24, 40), (cx - a // 2 - 2, cy - a * 3 // 2 - 2, a + 4, a * 3 + 4), border_radius=4)
+        a = S(13)
+        cx, cy = area.left + S(46), area.centery
+        base = (20, 24, 40)
+        pygame.draw.rect(card, base, (cx - a * 3 // 2 - 2, cy - a // 2 - 2, a * 3 + 4, a + 4), border_radius=S(4))
+        pygame.draw.rect(card, base, (cx - a // 2 - 2, cy - a * 3 // 2 - 2, a + 4, a * 3 + 4), border_radius=S(4))
         for btn, (dx, dy) in {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}.items():
-            pygame.draw.rect(card, col(btn), (cx + dx * a - a // 2, cy + dy * a - a // 2, a, a), border_radius=3)
+            pygame.draw.rect(card, col(btn), (cx + dx * a - a // 2, cy + dy * a - a // 2, a, a), border_radius=S(3))
         # A / B
-        bx, by = area.right - 40, area.centery - 10
-        for btn, (ox, oy) in {"a": (0, 0), "b": (-34, 12)}.items():
-            pygame.draw.circle(card, col(btn), (bx + ox, by + oy), 13)
-            t = self.f_small.render(btn.upper(), True, TEXT)
+        bx, by = area.right - S(40), area.centery - S(6)
+        for btn, (ox, oy) in {"a": (0, 0), "b": (-S(34), S(12))}.items():
+            self._circle(card, col(btn), (bx + ox, by + oy), S(13))
+            t = self.font(12, True).render(btn.upper(), True, TEXT)
             card.blit(t, t.get_rect(center=(bx + ox, by + oy)))
-        # Start
-        sr = pygame.Rect(0, 0, 40, 10)
-        sr.center = (area.centerx + 2, area.bottom - 16)
-        pygame.draw.rect(card, col("start"), sr, border_radius=5)
-        t = self.f_tiny.render("START", True, MUTED)
-        card.blit(t, t.get_rect(center=(sr.centerx, sr.top - 9)))
+        # Start + current action label
+        sr = pygame.Rect(0, 0, S(40), S(10))
+        sr.center = (area.centerx + S(2), area.bottom - S(14))
+        pygame.draw.rect(card, col("start"), sr, border_radius=S(5))
         if on:
-            lab = self.f_small.render(ACTION_LABELS.get(on, on), True, ACCENT)
-            card.blit(lab, lab.get_rect(midtop=(area.centerx + 2, area.top + 8)))
+            lab = self.font(13, True).render(ACTION_LABELS.get(on, on), True, ACCENT)
+            card.blit(lab, lab.get_rect(center=(area.centerx + S(2), area.centery - S(6))))

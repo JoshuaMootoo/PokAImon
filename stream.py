@@ -15,7 +15,8 @@ Usage:
     python stream.py --speed 2             # 2x game speed (audio gets choppy above 1x)
     python stream.py --model checkpoints/final_model.zip   # pin a model, no hot-reload
 
-Keys: M mute, F / F11 fullscreen, Q / Esc save and quit.
+Keys: S settings (aspect ratio, sprite set, fullscreen), M mute,
+F / F11 fullscreen, Q / Esc save and quit.  Settings live in settings.json.
 """
 
 import argparse
@@ -29,6 +30,7 @@ from env import PokemonBlueEnv
 from env.pokemon_env import ACTIONS
 from viewer.audio import AudioOut
 from viewer.overlay import Overlay
+from viewer.settings import load_settings
 
 ROM_PATH    = "pokemon_blue.gb"
 STATE_PATH  = "init.state"
@@ -128,7 +130,7 @@ def main():
     else:
         print("Starting a new live run from init.state.")
 
-    overlay = Overlay(env)
+    overlay = Overlay(env, load_settings())
     audio = AudioOut(env.pyboy.sound.sample_rate) if use_audio else None
     if audio and args.mute:
         audio.toggle_mute()
