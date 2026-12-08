@@ -15,6 +15,7 @@ Layout (1280x720 canvas, scales with the window):
 """
 
 import math
+import os
 import time
 
 import cv2
@@ -27,7 +28,7 @@ from env.memory import (
     BADGES, BATTLE_FLAG, MAP_ID, MONEY_0, PARTY_COUNT, PLAYER_X, PLAYER_Y,
     POKEDEX_OWNED_START, count_bits, read_bcd, read_party_pokemon,
 )
-from env.species import species_name
+from env.species import TYPE_NAMES, species_dex, species_name
 
 # ---------------------------------------------------------------------------
 # Theme
@@ -65,6 +66,16 @@ MILESTONE_TITLES = {
     "hall_of_fame": "Hall of Fame!",
 }
 
+SPRITE_DIR = os.path.join("assets", "sprites", "red-blue")
+
+TYPE_COLORS = {
+    "Normal": (168, 168, 120), "Fighting": (192, 48, 40), "Flying": (168, 144, 240),
+    "Poison": (160, 64, 160), "Ground": (224, 192, 104), "Rock": (184, 160, 56),
+    "Bug": (168, 184, 32), "Ghost": (112, 88, 152), "Fire": (240, 128, 48),
+    "Water": (104, 144, 240), "Grass": (120, 200, 80), "Electric": (248, 208, 48),
+    "Psychic": (248, 88, 136), "Ice": (152, 216, 216), "Dragon": (112, 56, 248),
+}
+
 ACTION_LABELS = {"up": "Up", "down": "Down", "left": "Left", "right": "Right",
                  "a": "A", "b": "B", "start": "Start"}
 
@@ -75,6 +86,31 @@ def milestone_title(key: str) -> str:
     if key.startswith("badge_"):
         return f"{key[6:].title()} Badge"
     return key.replace("_", " ").title()
+
+
+def pokeball(surf, center, r, color):
+    """Outline Poke Ball, used for empty slots and missing sprites."""
+    x, y = center
+    pygame.draw.circle(surf, color, center, r, width=2)
+    pygame.draw.line(surf, color, (x - r, y), (x + r, y), 2)
+    pygame.draw.circle(surf, CARD, center, r // 3)
+    pygame.draw.circle(surf, color, center, r // 3, width=2)
+
+
+def status_label(status, fainted):
+    if fainted:
+        return "FNT", (150, 150, 160)
+    if status & 0x07:
+        return "SLP", (160, 160, 190)
+    if status & 0x08:
+        return "PSN", (200, 120, 220)
+    if status & 0x10:
+        return "BRN", (255, 140, 80)
+    if status & 0x20:
+        return "FRZ", (140, 220, 255)
+    if status & 0x40:
+        return "PAR", (250, 210, 70)
+    return None
 
 
 def _font(size, bold=False):
@@ -121,7 +157,10 @@ class Overlay:
         self.muted = False
         self.toasts = []             # [(text, color, created)]
         self._snapshot = None
+        self._sprites = {}
         self.snapshot_state()
+        if not os.path.isdir(SPRITE_DIR):
+            self.toast("Tip: run setup_sprites.py to show team sprites", MUTED)
 
     # ------------------------------------------------------------------
     # Public API
@@ -347,8 +386,7 @@ class Overlay:
     def _build_panel(self):
         panel = pygame.Surface((COL_W, GAME_H + 40), pygame.SRCALPHA)
         y = 0
-        y = self._milestone_card(panel, y) + 12
-        y = self._badges_card(panel, y) + 12
+        y = self._progress_card(panel, y) + 12
         y = self._party_card(panel, y) + 12
         bottom_h = panel.get_height() - y
         half = (COL_W - 12) // 2
@@ -356,15 +394,17 @@ class Overlay:
         self._stats_card(panel, half + 12, y, COL_W - half - 12, bottom_h)
         return panel
 
-    def _milestone_card(self, panel, y):
+    def _progress_card(self, panel, y):
+        """Milestone, where the guide points next, progress bar and badges."""
         g = self.env.guide
-        card = self._card(COL_W, 112)
-        self._label(card, f"Milestone {g.milestone_index} of {NUM_MILESTONES - 1}", (18, 14))
-        card.blit(self.f_big.render(milestone_title(g.milestone_name), True, TEXT), (18, 32))
+        bits = self.env.pyboy.memory[BADGES]
+        card = self._card(COL_W, 150)
+        self._label(card, f"Milestone {g.milestone_index} of {NUM_MILESTONES - 1}", (18, 12))
+        card.blit(self.f_big.render(milestone_title(g.milestone_name), True, TEXT), (18, 28))
         nxt = self.f_body.render(f"Heading for  {map_name(g.target_map_id)}", True, ACCENT)
-        card.blit(nxt, (18, 64))
+        card.blit(nxt, (18, 58))
         # progress bar with a notch per milestone
-        bar = pygame.Rect(18, 92, COL_W - 36, 8)
+        bar = pygame.Rect(18, 84, COL_W - 36, 8)
         pygame.draw.rect(card, (16, 20, 36), bar, border_radius=4)
         fill = bar.copy()
         fill.width = max(8, int(bar.width * g.progress))
@@ -372,63 +412,113 @@ class Overlay:
         for i in range(1, NUM_MILESTONES - 1):
             x = bar.left + int(bar.width * i / (NUM_MILESTONES - 1))
             pygame.draw.line(card, CARD, (x, bar.top), (x, bar.bottom - 1))
+        # badges
+        slot = (COL_W - 36) / 8
+        for i, (name, color) in enumerate(BADGE_INFO):
+            cx, cy = int(18 + slot * i + slot / 2), 114
+            if bits & (1 << i):
+                pygame.draw.circle(card, _lerp(color, (255, 255, 255), 0.35), (cx, cy), 12)
+                pygame.draw.circle(card, color, (cx, cy), 10)
+                pygame.draw.circle(card, (255, 255, 255), (cx - 4, cy - 4), 2)
+                fg = TEXT
+            else:
+                pygame.draw.circle(card, (18, 22, 40), (cx, cy), 11)
+                pygame.draw.circle(card, DIM, (cx, cy), 11, width=2)
+                fg = DIM
+            t = self.f_tiny.render(name, True, fg)
+            card.blit(t, t.get_rect(center=(cx, cy + 22)))
         panel.blit(card, (0, y))
         return y + card.get_height()
 
-    def _badges_card(self, panel, y):
-        mem = self.env.pyboy.memory
-        bits = mem[BADGES]
-        card = self._card(COL_W, 92)
-        self._label(card, f"Badges  {bin(bits).count('1')}/8", (18, 12))
-        slot = (COL_W - 36) / 8
-        for i, (name, color) in enumerate(BADGE_INFO):
-            cx = int(18 + slot * i + slot / 2)
-            cy = 50
-            if bits & (1 << i):
-                pygame.draw.circle(card, _lerp(color, (255, 255, 255), 0.35), (cx, cy), 17)
-                pygame.draw.circle(card, color, (cx, cy), 14)
-                pygame.draw.circle(card, (255, 255, 255), (cx - 5, cy - 5), 3)
-                fg = TEXT
-            else:
-                pygame.draw.circle(card, (18, 22, 40), (cx, cy), 15)
-                pygame.draw.circle(card, DIM, (cx, cy), 15, width=2)
-                fg = DIM
-            t = self.f_tiny.render(name, True, fg)
-            card.blit(t, t.get_rect(center=(cx, cy + 28)))
-        panel.blit(card, (0, y))
-        return y + card.get_height()
+    def _sprite(self, species):
+        """64x64 sprite surface for an internal species index, or None."""
+        dex = species_dex(species)
+        if dex is None:
+            return None
+        if dex not in self._sprites:
+            surf = None
+            path = os.path.join(SPRITE_DIR, f"{dex}.png")
+            if os.path.exists(path):
+                try:
+                    img = pygame.image.load(path).convert_alpha()
+                    w, h = img.get_size()
+                    canvas = pygame.Surface((56, 56), pygame.SRCALPHA)
+                    canvas.blit(img, ((56 - w) // 2, 56 - h))   # bottom-centred like in game
+                    surf = pygame.transform.scale(canvas, (64, 64))
+                except pygame.error:
+                    surf = None
+            self._sprites[dex] = surf
+        return self._sprites[dex]
 
     def _party_card(self, panel, y):
         mem = self.env.pyboy.memory
         count = min(mem[PARTY_COUNT], 6)
-        card = self._card(COL_W, 186)
+        card = self._card(COL_W, 290)
         self._label(card, f"Team  {count}/6", (18, 12))
-        cols, sw, sh = 2, (COL_W - 36 - 10) // 2, 46
+        sw, sh = (COL_W - 36 - 10) // 2, 80
         for i in range(6):
-            sx = 18 + (i % cols) * (sw + 10)
-            sy = 34 + (i // cols) * (sh + 4)
+            sx = 18 + (i % 2) * (sw + 10)
+            sy = 32 + (i // 2) * (sh + 4)
             r = pygame.Rect(sx, sy, sw, sh)
             if i >= count:
-                pygame.draw.rect(card, (22, 27, 46), r, border_radius=10)
-                t = self.f_tiny.render("empty", True, DIM)
-                card.blit(t, t.get_rect(center=r.center))
+                pygame.draw.rect(card, (22, 27, 46), r, border_radius=12)
+                pokeball(card, r.center, 14, DIM)
                 continue
-            mon = read_party_pokemon(mem, i)
-            pygame.draw.rect(card, (34, 41, 68), r, border_radius=10)
-            card.blit(self.f_med.render(species_name(mon["species"]), True, TEXT), (sx + 12, sy + 4))
-            lv = self.f_small.render(f"Lv {mon['level']}", True, GOLD)
-            card.blit(lv, (r.right - lv.get_width() - 12, sy + 7))
-            frac = mon["cur_hp"] / mon["max_hp"] if mon["max_hp"] else 0.0
-            bar = pygame.Rect(sx + 12, sy + 30, sw - 24 - 62, 7)
-            pygame.draw.rect(card, (16, 20, 36), bar, border_radius=4)
-            fill = bar.copy()
-            fill.width = int(bar.width * max(0.0, min(frac, 1.0)))
-            if fill.width:
-                pygame.draw.rect(card, _hp_color(frac), fill, border_radius=4)
-            hp = self.f_tiny.render(f"{mon['cur_hp']}/{mon['max_hp']}", True, MUTED)
-            card.blit(hp, (r.right - hp.get_width() - 12, sy + 26))
+            self._party_slot(card, r, read_party_pokemon(mem, i), lead=(i == 0))
         panel.blit(card, (0, y))
         return y + card.get_height()
+
+    def _party_slot(self, card, r, mon, lead):
+        fainted = mon["cur_hp"] == 0
+        pygame.draw.rect(card, (34, 41, 68), r, border_radius=12)
+        if lead:
+            pygame.draw.rect(card, _lerp(CARD_EDGE, ACCENT, 0.5), r, width=1, border_radius=12)
+
+        # sprite on a soft circle
+        spot = (r.left + 40, r.centery)
+        pygame.draw.circle(card, (44, 53, 86), spot, 32)
+        sprite = self._sprite(mon["species"])
+        if sprite is not None:
+            if fainted:
+                sprite = pygame.transform.grayscale(sprite)
+                sprite.set_alpha(110)
+            card.blit(sprite, sprite.get_rect(center=spot))
+        else:
+            pokeball(card, spot, 18, MUTED)
+
+        x = r.left + 80
+        right = r.right - 12
+        name = self.f_med.render(species_name(mon["species"]), True, MUTED if fainted else TEXT)
+        card.blit(name, (x, r.top + 6))
+        lv = self.f_small.render(f"Lv {mon['level']}", True, GOLD)
+        card.blit(lv, (right - lv.get_width(), r.top + 10))
+
+        # type chips + status
+        cx = x
+        types = []
+        for t in mon["types"]:
+            tn = TYPE_NAMES.get(t)
+            if tn and tn not in types:
+                types.append(tn)
+        for tn in types:
+            chip = self._chip(card, tn.upper(), cx, r.top + 31, TEXT,
+                              _lerp(TYPE_COLORS[tn], (30, 30, 40), 0.25), self.f_tiny)
+            cx = chip.right + 5
+        status = status_label(mon["status"], fainted)
+        if status:
+            text, color = status
+            self._chip(card, text, cx + 4, r.top + 31, (10, 12, 24), color, self.f_tiny)
+
+        # HP bar
+        frac = mon["cur_hp"] / mon["max_hp"] if mon["max_hp"] else 0.0
+        hp = self.f_tiny.render(f"{mon['cur_hp']}/{mon['max_hp']}", True, MUTED)
+        bar = pygame.Rect(x, r.bottom - 15, right - x - hp.get_width() - 8, 7)
+        pygame.draw.rect(card, (16, 20, 36), bar, border_radius=4)
+        fill = bar.copy()
+        fill.width = int(bar.width * max(0.0, min(frac, 1.0)))
+        if fill.width:
+            pygame.draw.rect(card, _hp_color(frac), fill, border_radius=4)
+        card.blit(hp, (right - hp.get_width(), bar.centery - hp.get_height() // 2))
 
     def _map_card(self, panel, x, y, w, h):
         mem = self.env.pyboy.memory
@@ -477,11 +567,11 @@ class Overlay:
         rows = [("Pokédex", f"{owned}/151"), ("Money", f"${money:,}"),
                 ("Steps played", f"{self.env.total_steps:,}")]
         for i, (k, v) in enumerate(rows):
-            ry = 12 + i * 26
+            ry = 10 + i * 22
             self._label(card, k, (16, ry + 3))
             t = self.f_med.render(v, True, TEXT)
             card.blit(t, (w - 16 - t.get_width(), ry))
-        self._controller(card, pygame.Rect(16, 96, w - 32, h - 108))
+        self._controller(card, pygame.Rect(16, 80, w - 32, h - 90))
         panel.blit(card, (x, y))
 
     def _controller(self, card, area):

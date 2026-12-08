@@ -11,6 +11,7 @@ states are git-ignored and must never be committed.
 ```
 pip install -r requirements.txt
 python create_save_state.py    # play the intro, press Enter in the terminal to save init.state
+python setup_sprites.py        # optional: Red/Blue sprites for the team panel (not committed)
 ```
 
 ## Train
@@ -35,7 +36,7 @@ python stream.py --model checkpoints/final_model.zip --speed 2 --mute
 
 One window (1280x720, resizable, F for fullscreen) with the game at 4x and its
 audio, plus a dashboard: milestone progress and where the guide is heading,
-badges, team with HP bars, the exploration heatmap for the current area, the
+badges, the team (Red/Blue sprite, level, types, status and HP), the exploration heatmap for the current area, the
 buttons the AI is pressing, and pop-ups for new areas, battles, level ups and
 catches. M mutes, Q / Esc saves and quits.
 

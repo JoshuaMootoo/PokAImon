@@ -32,6 +32,8 @@ OFF_SPECIES   = 0x00
 OFF_CUR_HP_HI = 0x01   # current HP, big-endian 2 bytes
 OFF_CUR_HP_LO = 0x02
 OFF_STATUS    = 0x04   # bit flags: sleep(0-2), poison(3), burn(4), freeze(5), paralysis(6)
+OFF_TYPE1     = 0x05
+OFF_TYPE2     = 0x06
 # 0x07 = catch rate (1B), 0x08-0x0B = move IDs (4×1B), 0x0C-0x0D = OT ID (2B)
 OFF_XP_0      = 0x0E   # XP, big-endian 3 bytes (was wrongly 0x07 = catch rate)
 OFF_XP_1      = 0x0F
@@ -75,7 +77,8 @@ def read_party_pokemon(memory, slot_index: int) -> dict:
     Returns zeros for empty/invalid slots.
     """
     if slot_index < 0 or slot_index > 5:
-        return {"species": 0, "cur_hp": 0, "max_hp": 0, "level": 0, "status": 0, "xp": 0}
+        return {"species": 0, "cur_hp": 0, "max_hp": 0, "level": 0, "status": 0, "xp": 0,
+                "types": (0, 0)}
 
     base = PARTY_ADDRS[slot_index]
     species = memory[base + OFF_SPECIES]
@@ -95,6 +98,7 @@ def read_party_pokemon(memory, slot_index: int) -> dict:
         "level":   level,
         "status":  status,
         "xp":      xp,
+        "types":   (memory[base + OFF_TYPE1], memory[base + OFF_TYPE2]),
     }
 
 
