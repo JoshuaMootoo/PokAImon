@@ -122,6 +122,8 @@ class PokemonBlueEnv(gymnasium.Env):
         # (draw the frame, queue its audio, pace to real time).  fn() -> None
         self.frame_callback = None
         self.total_steps: int = 0   # steps across all episodes / sessions
+        self.whiteouts: int = 0     # times the whole party has fainted (persisted)
+        self._wiped = False
 
         # Always headless and unthrottled: a live viewer draws the screen,
         # plays the audio and paces frames itself via frame_callback.
@@ -215,6 +217,11 @@ class PokemonBlueEnv(gymnasium.Env):
 
         self.current_step += 1
         self.total_steps += 1
+        mem = self.pyboy.memory
+        wiped = mem[PARTY_COUNT] > 0 and read_party_hp_fraction(mem) == 0.0
+        if wiped and not self._wiped:
+            self.whiteouts += 1
+        self._wiped = wiped
         terminated = False
         truncated = self.max_steps is not None and self.current_step >= self.max_steps
 
@@ -225,6 +232,7 @@ class PokemonBlueEnv(gymnasium.Env):
             "pokedex": self.prev_pokedex_count,
             "guide_milestone": self.guide.milestone_index,
             "guide_name": self.guide.milestone_name,
+            "whiteouts": self.whiteouts,
         }
         return obs, reward, terminated, truncated, info
 
@@ -257,6 +265,7 @@ class PokemonBlueEnv(gymnasium.Env):
         self.pyboy.save_state(buf)
         meta = {
             "total_steps": self.total_steps,
+            "whiteouts": self.whiteouts,
             "visited_maps": sorted(int(m) for m in self.visited_maps),
             "tile_visit_count": [[int(m), int(x), int(y), int(c)]
                                  for (m, x, y), c in self.tile_visit_count.items()],
@@ -286,6 +295,7 @@ class PokemonBlueEnv(gymnasium.Env):
 
         self._has_loaded_state = True
         self.total_steps = meta.get("total_steps", 0)
+        self.whiteouts = meta.get("whiteouts", 0)
         self.visited_maps = set(meta.get("visited_maps", []))
         self.tile_visit_count = {(m, x, y): c
                                  for m, x, y, c in meta.get("tile_visit_count", [])}

@@ -273,7 +273,7 @@ class Overlay:
             "owned": count_bits(mem, POKEDEX_OWNED_START, 19),
             "milestone": self.env.guide.milestone_index,
             "maps_seen": set(self.env.visited_maps),
-            "fainted": False,
+            "whiteouts": self.env.whiteouts,
         }
 
     def set_action(self, action_name: str) -> None:
@@ -488,7 +488,6 @@ class Overlay:
         old = self._snapshot
         self.snapshot_state()
         new = self._snapshot
-        mem = self.env.pyboy.memory
 
         if new["map"] != old["map"] and new["map"] not in old["maps_seen"]:
             self.toast(f"New area: {map_name(new['map'])}", ACCENT)
@@ -515,12 +514,9 @@ class Overlay:
         if new["owned"] > old["owned"]:
             self.toast(f"Pokédex: {new['owned']} caught", GREEN)
 
-        count = min(mem[PARTY_COUNT], 6)
-        fainted = count > 0 and all(
-            read_party_pokemon(mem, i)["cur_hp"] == 0 for i in range(count))
-        if fainted and not old["fainted"]:
-            self.toast("The whole team fainted...", RED)
-        new["fainted"] = fainted
+        if new["whiteouts"] > old["whiteouts"]:
+            n = new["whiteouts"]
+            self.toast(f"Whited out! ({n} time{'s' if n != 1 else ''} so far)", RED)
 
     # ------------------------------------------------------------------
     # Drawing helpers
@@ -770,6 +766,13 @@ class Overlay:
         W = panel.get_width()
         card = self._card(W, h)
         self._label(card, f"Team  {count}/6", (S(18), S(12)))
+        wo = self.env.whiteouts
+        wo_text = self.font(12, True).render(
+            f"WHITED OUT  {wo}", True, RED if wo else MUTED)
+        skull_r = S(5)
+        wx = W - S(18) - wo_text.get_width()
+        card.blit(wo_text, (wx, S(12)))
+        self._circle(card, RED if wo else DIM, (wx - S(10), S(12) + wo_text.get_height() // 2), skull_r)
         cols = 3 if W >= S(820) else 2
         rows = 6 // cols
         gap, top, pad = S(8), S(32), S(14)
