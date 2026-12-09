@@ -149,6 +149,12 @@ def status_label(status, fainted):
     return None
 
 
+def format_duration(seconds) -> str:
+    """12345 -> '3:25:45' (hours keep growing past 99)."""
+    t = int(seconds)
+    return f"{t // 3600}:{t // 60 % 60:02d}:{t % 60:02d}"
+
+
 def _lerp(a, b, t):
     return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
@@ -627,8 +633,7 @@ class Overlay:
         live = self._chip(s, "LIVE", S(24), S(22), TEXT, _lerp((90, 20, 30), RED, pulse))
         title = self.font(22, True).render("PokAImon", True, TEXT)
         s.blit(title, (live.right + S(14), live.centery - title.get_height() // 2))
-        sub = self.font(15).render("AI plays Pokémon Blue", True, MUTED)
-        s.blit(sub, (live.right + S(26) + title.get_width(), live.centery - sub.get_height() // 2))
+        sx = live.right + S(26) + title.get_width()
 
         x = s.get_width() - S(24)
         flash = time.time() < self.model_flash_until
@@ -641,7 +646,50 @@ class Overlay:
             r = self._chip(s, "IN BATTLE", x, S(22), TEXT, RED, right=True)
             x = r.left - S(10)
         if self.muted:
-            self._chip(s, "MUTED (M)", x, S(22), TEXT, DIM, right=True)
+            r = self._chip(s, "MUTED (M)", x, S(22), TEXT, DIM, right=True)
+            x = r.left - S(10)
+
+        # Subtitle, then the run timer; drop the subtitle when space is short.
+        sub = self.font(15).render("AI plays Pokémon Blue", True, MUTED)
+        timer_x = sx + sub.get_width() + S(18)
+        compact = False
+        if timer_x + self._run_timer_width() > x:
+            timer_x = sx - S(4)
+            compact = timer_x + self._run_timer_width() > x
+        else:
+            s.blit(sub, (sx, live.centery - sub.get_height() // 2))
+        self._run_timer(s, timer_x, live.centery, compact)
+
+    def _run_timer_parts(self, compact=False):
+        label = self.font(10, True).render("" if compact else "RUN TIME", True, MUTED)
+        clock = self.font(20, True).render(format_duration(self.env.play_seconds), True, GOLD)
+        return label, clock
+
+    def _run_timer_width(self, compact=False):
+        label, clock = self._run_timer_parts(compact)
+        gap = 0 if compact else self.S(8)
+        return self.S(30) + label.get_width() + gap + clock.get_width() + self.S(10)
+
+    def _run_timer(self, s, x, cy, compact=False):
+        """Speedrun-style clock: total time the live run has been playing."""
+        S = self.S
+        label, clock = self._run_timer_parts(compact)
+        r = pygame.Rect(x, 0, self._run_timer_width(compact), clock.get_height() + S(6))
+        r.centery = cy
+        pygame.draw.rect(s, CARD, r, border_radius=r.height // 2)
+        pygame.draw.rect(s, CARD_EDGE, r, width=max(1, S(1)), border_radius=r.height // 2)
+        # Stopwatch icon: ring, crown and a hand that sweeps once a minute.
+        c, rad = (r.left + S(17), r.centery + S(1)), S(7)
+        self._circle(s, GOLD, c, rad, width=max(1, S(2)))
+        pygame.draw.line(s, GOLD, (c[0], c[1] - rad - S(1)), (c[0], c[1] - rad - S(3)), max(1, S(2)))
+        a = (self.env.play_seconds % 60) / 60 * 2 * math.pi
+        pygame.draw.line(s, GOLD, c, (c[0] + math.sin(a) * (rad - S(3)),
+                                      c[1] - math.cos(a) * (rad - S(3))), max(1, S(2)))
+        lx = r.left + S(30)
+        s.blit(label, (lx, r.centery - label.get_height() // 2))
+        gap = 0 if compact else S(8)
+        s.blit(clock, (lx + label.get_width() + gap, r.centery - clock.get_height() // 2))
+        return r
 
     def _learning_chip(self, s, x):
         """'LEARNING · n updates' chip with a sparkline of reward per update."""

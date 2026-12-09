@@ -144,6 +144,8 @@ class PokemonBlueEnv(gymnasium.Env):
         self.frame_callback = None
         self.total_steps: int = 0   # steps across all episodes / sessions
         self.whiteouts: int = 0     # times the whole party has fainted (persisted)
+        self.play_seconds: float = 0.0  # real time the live run has been playing (persisted)
+        self.play_seconds_saved = True  # False when an old save had no timer yet
         self._wiped = False
 
         # Always headless and unthrottled: a live viewer draws the screen,
@@ -328,6 +330,7 @@ class PokemonBlueEnv(gymnasium.Env):
         meta = {
             "total_steps": self.total_steps,
             "whiteouts": self.whiteouts,
+            "play_seconds": round(self.play_seconds, 1),
             "visited_maps": sorted(int(m) for m in self.visited_maps),
             "tile_visit_count": [[int(m), int(x), int(y), int(c)]
                                  for (m, x, y), c in self.tile_visit_count.items()],
@@ -360,6 +363,8 @@ class PokemonBlueEnv(gymnasium.Env):
         self._has_loaded_state = True
         self.total_steps = meta.get("total_steps", 0)
         self.whiteouts = meta.get("whiteouts", 0)
+        self.play_seconds = float(meta.get("play_seconds", 0.0))
+        self.play_seconds_saved = "play_seconds" in meta
         self.visited_maps = set(meta.get("visited_maps", []))
         self.tile_visit_count = {(m, x, y): c
                                  for m, x, y, c in meta.get("tile_visit_count", [])}

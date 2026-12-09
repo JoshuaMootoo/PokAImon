@@ -22,6 +22,11 @@ BATTLE_FLAG = 0xD057  # 0=none, 1=wild battle, 2=trainer battle
 POKEDEX_OWNED_START = 0xD2F7  # 19 bytes, bit-packed (Pokemon #1 = bit 0 of byte 0)
 POKEDEX_SEEN_START  = 0xD30A  # 19 bytes, same layout
 
+# In-game play clock (shown on the save screen); counts emulated frames.
+PLAY_TIME_HOURS   = 0xDA41
+PLAY_TIME_MINUTES = 0xDA43
+PLAY_TIME_SECONDS = 0xDA44
+
 # Base addresses for each of the 6 party slots (44 bytes each)
 PARTY_ADDRS = [0xD16B, 0xD197, 0xD1C3, 0xD1EF, 0xD21B, 0xD247]
 
@@ -154,3 +159,8 @@ def read_party_xp_total(memory) -> int:
     for i in range(min(party_size, 6)):
         total += read_party_pokemon(memory, i)["xp"]
     return total
+
+
+def read_play_time(mem) -> int:
+    """The in-game play clock in whole seconds."""
+    return mem[PLAY_TIME_HOURS] * 3600 + mem[PLAY_TIME_MINUTES] * 60 + mem[PLAY_TIME_SECONDS]

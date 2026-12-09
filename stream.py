@@ -42,7 +42,8 @@ from env.pokemon_env import ACTIONS
 from env.ui import SELF_OPENED as SELF_OPENED_MENUS
 from train import PPO_KWARGS, checkpoint_obs_keys
 from viewer.audio import AudioOut
-from viewer.overlay import Overlay
+from env.memory import read_play_time
+from viewer.overlay import Overlay, format_duration
 from viewer.settings import load_settings
 
 ROM_PATH    = "pokemon_blue.gb"
@@ -151,6 +152,7 @@ class Live:
         self.frame_time = 1.0 / (GB_FPS * args.speed) if args.speed > 0 else 0.0
         self.next_frame = time.perf_counter()
         self.perf = {"frames": 0, "steps": 0, "since": time.perf_counter()}
+        self.last_tick = time.perf_counter()
         self.steps_since_save = 0
         self.random_left = 0
         self.learning = {"updates": 0, "learned": 0, "rewards": []}
@@ -165,8 +167,16 @@ class Live:
             self.audio.toggle_mute()
             self.overlay.muted = self.audio.muted
 
+    def tick_timer(self):
+        """Add real time since the last call to the run timer.  Long gaps
+        (PC asleep, debugger) are capped so they don't count as play."""
+        now = time.perf_counter()
+        self.env.play_seconds += min(now - self.last_tick, 120.0)
+        self.last_tick = now
+
     def on_frame(self):
         self.perf["frames"] += 1
+        self.tick_timer()
         if self.audio:
             self.audio.push(self.env.pyboy.sound.ndarray)
         self.overlay.draw_frame()
@@ -380,9 +390,15 @@ def main():
         stuck_reset_tiles=0,
     )
     obs, _ = env.reset()
+    start_clock = read_play_time(env.pyboy.memory)    # init.state's in-game clock
     if not args.fresh and env.load_progress(args.save_dir):
         print(f"Resumed live run from {args.save_dir} "
               f"({env.total_steps:,} steps, milestone '{env.guide.milestone_name}').")
+        if not env.play_seconds_saved:
+            # Save from before the run timer: count the run so far from the
+            # in-game clock (the live game runs at real speed).
+            env.play_seconds = max(0, read_play_time(env.pyboy.memory) - start_clock)
+            print(f"Run timer started from the in-game clock: {format_duration(env.play_seconds)}.")
         obs = env._get_obs()
     else:
         print("Starting a new live run from init.state.")
@@ -466,6 +482,7 @@ def watch(live, obs):
             overlay.draw_waiting("Waiting for a checkpoint from train.py...")
             live.handle_input()
             time.sleep(0.2)
+            live.last_tick = time.perf_counter()     # not playing yet: don't count it
             model_path, model_steps = find_latest_checkpoint()
     print(f"Loading: {model_path}")
     match_layout(env, model_path)
