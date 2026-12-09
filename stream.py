@@ -39,7 +39,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv
 
 from env import PokemonBlueEnv
 from env.pokemon_env import ACTIONS
-from train import PPO_KWARGS
+from train import PPO_KWARGS, checkpoint_has_tiles
 from viewer.audio import AudioOut
 from viewer.overlay import Overlay
 from viewer.settings import load_settings
@@ -57,6 +57,7 @@ LIVE_OVERRIDES = dict(n_steps=512, batch_size=128)
 # Random moves used to get unstuck: mostly walking, plus A/B to clear text and menus.
 UNSTICK_ACTIONS = [0, 1, 2, 3, 0, 1, 2, 3, 4, 5]
 UNSTICK_BURST = 40
+YELLOW = (255, 210, 80)
 
 
 class Quit(Exception):
@@ -86,7 +87,22 @@ def find_latest_checkpoint():
     return latest, step_count(latest)
 
 
+def match_layout(env, path):
+    """Make the env's observation layout match a checkpoint's.  Models trained
+    before the tile map existed don't get the "tiles" observation."""
+    has = checkpoint_has_tiles(path)
+    if has != env.tile_obs:
+        env.set_tile_obs(has)
+    if not has:
+        print(f"{path} was trained without the tile map in its observation; "
+              "it plays without it (tiles are still logged and shown).")
+
+
 def check_compatible(model, path, env):
+    if set(model.observation_space.spaces) != set(env.observation_space.spaces):
+        raise SystemExit(f"Checkpoint {path} has observations "
+                         f"{sorted(model.observation_space.spaces)} but the env provides "
+                         f"{sorted(env.observation_space.spaces)}.")
     want = env.observation_space["memory_features"].shape
     got = model.observation_space["memory_features"].shape
     if got != want:
@@ -251,6 +267,16 @@ class LiveLearning(BaseCallback):
         path, steps = find_latest_checkpoint()
         if path and path != self.adopted and steps > self.model.num_timesteps:
             try:
+                same_layout = checkpoint_has_tiles(path) == live.env.tile_obs
+            except Exception:
+                same_layout = False
+            if not same_layout:
+                # e.g. the live model predates the tile map and train.py's doesn't
+                print(f"Not adopting {path}: its observation layout differs from the live model's "
+                      "(start with --fresh to switch to the new layout).")
+                self.adopted = path
+                return
+            try:
                 self.model.set_parameters(path, device=self.model.device)
             except Exception as e:
                 print(f"Could not adopt {path}: {e}")
@@ -379,7 +405,6 @@ def main():
 
 def learn(live):
     args, env, overlay = live.args, live.env, live.overlay
-    vec_env = DummyVecEnv([lambda: LiveEnv(env, live)])
     live_path = os.path.join(args.save_dir, "model.zip")
 
     if args.model:
@@ -392,7 +417,12 @@ def learn(live):
             source = None
 
     if source:
+        match_layout(env, source)
+    vec_env = DummyVecEnv([lambda: LiveEnv(env, live)])
+    if source:
         print(f"Learning live, starting from {source}")
+        if not env.tile_obs:
+            overlay.toast("This model can't see tile types (trained before they existed)", YELLOW)
         model = PPO.load(source, env=vec_env, device="auto", **LIVE_OVERRIDES)
         check_compatible(model, source, env)
         if source == live_path:
@@ -427,6 +457,8 @@ def watch(live, obs):
             time.sleep(0.2)
             model_path, model_steps = find_latest_checkpoint()
     print(f"Loading: {model_path}")
+    match_layout(env, model_path)
+    obs = env._get_obs()
     model = PPO.load(model_path, device="cpu")
     check_compatible(model, model_path, env)
     live.model = model
@@ -439,6 +471,8 @@ def watch(live, obs):
             new_path, new_steps = find_latest_checkpoint()
             if new_path and (new_path, new_steps) != (model_path, model_steps):
                 print(f"New checkpoint: {new_path}")
+                match_layout(env, new_path)
+                obs = env._get_obs()
                 model = PPO.load(new_path, device="cpu")
                 check_compatible(model, new_path, env)
                 model_path, model_steps = new_path, new_steps

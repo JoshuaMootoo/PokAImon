@@ -9,6 +9,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 
 import cv2
@@ -19,6 +20,8 @@ from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback,
 from stable_baselines3.common.utils import set_random_seed
 
 from env import PokemonBlueEnv
+from env.maps import map_name
+from env.tiles import TileMap
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -90,7 +93,7 @@ class LiveViewCallback(BaseCallback):
 # Env factory
 # ---------------------------------------------------------------------------
 
-def make_env(rank: int, seed: int = 0, continue_on_reset: bool = True):
+def make_env(rank: int, seed: int = 0, continue_on_reset: bool = True, tile_obs: bool = True):
     def _init():
         set_random_seed(seed + rank)
         return PokemonBlueEnv(
@@ -102,8 +105,46 @@ def make_env(rank: int, seed: int = 0, continue_on_reset: bool = True):
             # Keep playing across episode boundaries instead of jumping back
             # to Pallet Town every 4096 steps.
             continue_on_reset=continue_on_reset,
+            tile_obs=tile_obs,
         )
     return _init
+
+
+def checkpoint_has_tiles(path: str) -> bool:
+    """Was this checkpoint trained with the "tiles" observation?"""
+    from stable_baselines3.common.save_util import load_from_zip_file
+    data, _, _ = load_from_zip_file(path, load_data=True, device="cpu")
+    space = data.get("observation_space")
+    return space is not None and "tiles" in getattr(space, "spaces", {})
+
+
+class TileLogCallback(BaseCallback):
+    """Merge every worker's tile log into checkpoints/tile_map.json now and then."""
+
+    def __init__(self, every: int, path: str):
+        super().__init__()
+        self.every = every
+        self.path = path
+
+    def _on_step(self) -> bool:
+        if self.n_calls % self.every == 0:
+            self.save()
+        return True
+
+    def _on_training_end(self) -> None:
+        self.save()
+
+    def save(self):
+        try:
+            merged = TileMap()
+            for data in self.training_env.env_method("tile_log_json"):
+                merged.merge(TileMap.from_json(data))
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(merged.to_json(map_name), f, indent=1)
+            os.replace(tmp, self.path)
+        except Exception as e:
+            print(f"Could not save the tile log: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -133,13 +174,22 @@ def main():
             raise SystemExit(1)
 
     n_envs = args.envs
+
+    # Checkpoints from before the tile map was added to the observation can
+    # still be resumed: the envs are then built without it.
+    tile_obs = True
+    if args.resume and not checkpoint_has_tiles(args.resume):
+        tile_obs = False
+        print("This checkpoint was trained without the tile map in its observation, so it "
+              "keeps that layout (tiles are still logged).  Train from scratch (no --resume) "
+              "for a model that sees tile types.")
     print(f"Starting training with {n_envs} parallel environments.")
     print(f"Total timesteps: {TOTAL_TIMESTEPS:,}")
     if not args.no_render:
         print(f"Live view window: '{WINDOW_TITLE}' (pass --no-render to disable)\n")
 
     vec_env = SubprocVecEnv([
-        make_env(i, continue_on_reset=not args.reset_each_episode)
+        make_env(i, continue_on_reset=not args.reset_each_episode, tile_obs=tile_obs)
         for i in range(n_envs)
     ])
     vec_env = VecMonitor(vec_env)
@@ -181,6 +231,8 @@ def main():
             verbose=1,
         )
     ]
+    callbacks.append(TileLogCallback(max(CHECKPOINT_FREQ // n_envs, 1),
+                                     os.path.join(CHECKPOINT_DIR, "tile_map.json")))
     if not args.no_render:
         callbacks.append(LiveViewCallback(render_freq=100))
 

@@ -33,6 +33,7 @@ from env.memory import (
     BADGES, BATTLE_FLAG, MAP_ID, MONEY_0, PARTY_COUNT, PLAYER_X, PLAYER_Y,
     POKEDEX_OWNED_START, count_bits, read_bcd, read_party_pokemon,
 )
+from env import tiles
 from env.species import TYPE_NAMES, species_dex, species_name
 from viewer.settings import ASPECT_RATIOS, save_settings
 from viewer.sprites import SPRITE_SETS, download_set, is_installed, set_dir
@@ -56,6 +57,29 @@ GOLD = (255, 203, 5)
 RED = (255, 90, 95)
 GREEN = (91, 227, 125)
 YELLOW = (255, 210, 80)
+
+# Map card: colour per tile class (index = env.tiles class id)
+MAP_BG = (14, 18, 32)
+TILE_RGB = np.array([
+    MAP_BG,            # unknown
+    (96, 110, 160),    # walkable
+    (36, 43, 70),      # wall
+    (88, 196, 112),    # grass
+    (70, 140, 240),    # water
+    (240, 170, 70),    # ledge
+    (240, 90, 200),    # warp
+    (255, 214, 90),    # sign
+    (40, 120, 72),     # cut tree
+    (96, 110, 160),    # npc (never stored; drawn as dots)
+], dtype=np.uint8)
+NPC_RGB = (255, 120, 110)
+LEGEND_ORDER = [tiles.FLOOR, tiles.GRASS, tiles.WATER, tiles.LEDGE, tiles.WARP,
+                tiles.SIGN, tiles.TREE, tiles.WALL]
+LEGEND_NAMES = {tiles.FLOOR: "Path", tiles.GRASS: "Grass", tiles.WATER: "Water",
+                tiles.LEDGE: "Ledge", tiles.WARP: "Door", tiles.SIGN: "Sign",
+                tiles.TREE: "Tree", tiles.WALL: "Wall", tiles.NPC: "NPC"}
+LEGEND_RGB = {c: tuple(int(v) for v in TILE_RGB[c]) for c in LEGEND_ORDER}
+LEGEND_RGB[tiles.NPC] = NPC_RGB
 
 DESIGN_H = 720
 MARGIN = 24
@@ -888,44 +912,102 @@ class Overlay:
         card.blit(hp, (right - hp.get_width(), hp_y - hp.get_height() // 2))
 
     def _map_card(self, panel, x, y, w, h):
+        """What every square of the current area is, as far as the AI has seen.
+        Squares it has stood on are drawn brighter; NPCs are dots."""
         S = self.S
         mem = self.env.pyboy.memory
         card = self._card(w, h)
         cur = mem[MAP_ID]
-        self._label(card, "Explored here", (S(16), S(12)))
-        tiles = {(tx, ty): c for (m, tx, ty), c in self.env.tile_visit_count.items() if m == cur}
-        area = pygame.Rect(S(16), S(32), w - S(32), h - S(64))
-        pygame.draw.rect(card, (14, 18, 32), area, border_radius=S(8))
-        if tiles and area.width > 8 and area.height > 8:
-            xs = [p[0] for p in tiles]
-            ys = [p[1] for p in tiles]
-            mx, my = min(xs), min(ys)
-            gw, gh = max(xs) - mx + 1, max(ys) - my + 1
-            grid = np.zeros((gh, gw), dtype=np.float32)
-            for (tx, ty), c in tiles.items():
-                grid[ty - my, tx - mx] = c
-            visited = grid > 0
-            grid = np.log1p(grid)
-            norm = (grid / grid.max() * 200 + 55).astype(np.uint8)
-            rgb = cv2.cvtColor(cv2.applyColorMap(norm, cv2.COLORMAP_PLASMA), cv2.COLOR_BGR2RGB)
-            rgb[~visited] = (14, 18, 32)
+        self._label(card, "Map of this area", (S(16), S(12)))
+        grid = self.env.tile_map.grid(cur)
+        known = 0 if grid is None else int((grid != tiles.UNKNOWN).sum())
+        title_w = self.font(12, True).size("MAP OF THIS AREA")[0]
+        for text in (f"{known:,} tiles  ·  {len(self.env.visited_maps)} areas", f"{known:,} tiles"):
+            count = self.font(11).render(text, True, MUTED)
+            if S(16) + title_w + S(12) + count.get_width() <= w - S(16):
+                card.blit(count, (w - S(16) - count.get_width(), S(13)))
+                break
+
+        present = []
+        if grid is not None and known:
+            present = [c for c in LEGEND_ORDER if (grid == c).any()]
+        legend_rows = self._legend_layout(present, w - S(32))
+        legend_h = len(legend_rows) * S(16)
+        area = pygame.Rect(S(16), S(32), w - S(32), h - S(44) - legend_h)
+        pygame.draw.rect(card, MAP_BG, area, border_radius=S(8))
+
+        if known and area.width > 8 and area.height > 8:
+            ys, xs = np.nonzero(grid != tiles.UNKNOWN)
+            my, mx = int(ys.min()), int(xs.min())
+            gh, gw = int(ys.max()) - my + 1, int(xs.max()) - mx + 1
+            # Whole explored area if it fits at a readable size, otherwise a
+            # window of it centred on the player.
+            min_scale = max(2, S(6))
+            fit = min((area.width - S(8)) // gw, (area.height - S(8)) // gh)
+            if fit < min_scale:
+                px, py = mem[PLAYER_X], mem[PLAYER_Y]
+                vw = min(gw, max(1, (area.width - S(8)) // min_scale))
+                vh = min(gh, max(1, (area.height - S(8)) // min_scale))
+                mx = min(max(mx, px - vw // 2), mx + gw - vw)
+                my = min(max(my, py - vh // 2), my + gh - vh)
+                gw, gh = vw, vh
+            sub = grid[my:my + gh, mx:mx + gw]
+            rgb = TILE_RGB[sub].copy()
+            visits = np.zeros((gh, gw), dtype=bool)
+            for (m, tx, ty) in self.env.tile_visit_count:
+                if m == cur and mx <= tx < mx + gw and my <= ty < my + gh:
+                    visits[ty - my, tx - mx] = True
+            walk = np.isin(sub, (tiles.FLOOR, tiles.GRASS, tiles.WARP, tiles.WATER))
+            unseen_here = walk & ~visits
+            rgb[unseen_here] = (rgb[unseen_here] * 0.6).astype(np.uint8)
             scale = max(1, min((area.width - S(8)) // gw, (area.height - S(8)) // gh, S(14)))
             img = pygame.image.frombuffer(np.ascontiguousarray(rgb).tobytes(), (gw, gh), "RGB")
             img = pygame.transform.scale(img, (gw * scale, gh * scale))
             ox = area.centerx - img.get_width() // 2
             oy = area.centery - img.get_height() // 2
             card.blit(img, (ox, oy))
+
+            def centre(tx, ty):
+                return (ox + (tx - mx) * scale + scale // 2, oy + (ty - my) * scale + scale // 2)
+
+            if tiles.overworld_visible(mem):
+                for nx, ny in tiles.npc_positions(mem):
+                    if mx <= nx < mx + gw and my <= ny < my + gh:
+                        self._circle(card, NPC_RGB, centre(nx, ny), max(S(2), scale // 3))
             px, py = mem[PLAYER_X], mem[PLAYER_Y]
             if mx <= px < mx + gw and my <= py < my + gh:
-                c = (ox + (px - mx) * scale + scale // 2, oy + (py - my) * scale + scale // 2)
                 rad = max(S(3), min(scale // 2 + S(2), S(7)))
-                self._circle(card, (10, 12, 24), c, rad + S(2))
-                self._circle(card, (255, 255, 255), c, rad)
-        foot = self.font(11).render(
-            f"{len(self.env.tile_visit_count):,} tiles  ·  {len(self.env.visited_maps)} areas visited",
-            True, MUTED)
-        card.blit(foot, (S(16), h - S(24)))
+                self._circle(card, (10, 12, 24), centre(px, py), rad + S(2))
+                self._circle(card, (255, 255, 255), centre(px, py), rad)
+        elif area.height > S(20):
+            msg = self.font(11).render("Nothing mapped here yet", True, DIM)
+            card.blit(msg, msg.get_rect(center=area.center))
+
+        ly = area.bottom + S(6)
+        for row in legend_rows:
+            lx = S(16)
+            for cls, label_w in row:
+                sw = S(9)
+                pygame.draw.rect(card, LEGEND_RGB[cls], (lx, ly + S(3), sw, sw), border_radius=S(2))
+                t = self.font(10).render(LEGEND_NAMES[cls], True, MUTED)
+                card.blit(t, (lx + sw + S(4), ly))
+                lx += label_w
+            ly += S(16)
         panel.blit(card, (x, y))
+
+    def _legend_layout(self, classes, width):
+        """Split legend entries into rows that fit width: [[(cls, entry_w), ...], ...]."""
+        rows, row, used = [], [], 0
+        for c in classes:
+            ew = self.S(9) + self.S(4) + self.font(10).size(LEGEND_NAMES[c])[0] + self.S(10)
+            if row and used + ew > width:
+                rows.append(row)
+                row, used = [], 0
+            row.append((c, ew))
+            used += ew
+        if row:
+            rows.append(row)
+        return rows[:3]
 
     def _stats_card(self, panel, x, y, w, h):
         S = self.S

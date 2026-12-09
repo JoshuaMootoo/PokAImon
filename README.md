@@ -52,6 +52,26 @@ improves slowly. Run `train.py` alongside it to speed things up: whenever a
 background checkpoint has trained on more moves than the live model, the live
 run switches to it and keeps learning from there.
 
+**The tile map.** The AI reads what every square on screen is straight from
+the game's memory, the same way the game decides where you can walk:
+walkable, wall, tall grass, water, ledge, door/warp, sign, cuttable tree and
+NPC. Two things use it:
+
+- The model sees a 9x9 grid of tile types around the player (plus how often
+  it has stood on each square) as part of its observation, so it can learn
+  to walk through doors, avoid walls and head for unexplored paths instead of
+  working that out from pixels alone.
+- Everything it has seen is kept as a map per area and saved with the run as
+  `saves/live/tile_map.json` (and `checkpoints/tile_map.json` for `train.py`,
+  merged from all games). Each area is stored as readable rows, one
+  character per square: `.` walkable, `#` wall, `"` grass, `~` water,
+  `v` ledge, `D` door/warp, `S` sign, `T` cut tree, `?` not seen yet.
+  The dashboard's map card draws it in colour with the player and NPCs.
+
+Checkpoints trained before the tile map existed still load (with
+`--resume` or in `stream.py`); they just play without the tile observation.
+To get a model that uses it, train from scratch.
+
 If the AI goes 300 moves without finding a new tile, it tries a burst of 40
 random moves (shown on screen) to get unstuck (`--stuck-after 0` turns this off).
 
