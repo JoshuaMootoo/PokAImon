@@ -1,94 +1,77 @@
-"""stream.py — Live stream viewer for Pokemon Blue AI training.
+"""stream.py — Watch the AI play Pokemon Blue live, with sound, while it learns.
 
-Shows the AI playing at real game speed while train.py runs in the background.
-Automatically loads the latest checkpoint as training progresses — no restart needed.
+One window: the game with its audio, plus a stream-style dashboard
+(milestone progress, badges, team, exploration map, the controller inputs the
+AI is pressing, learning progress, and pop-ups for new areas, level ups, etc.).
+
+By default the live run learns as it plays: every 512 moves it pauses for a
+second, runs a PPO update on what just happened, and carries on with the
+improved model.  On its own that is slow (a few thousand moves an hour), so
+if train.py is running in the background, any background checkpoint that has
+trained on more moves than the live model is adopted, and live learning
+continues from there.
+
+The live run never resets: the game, exploration/milestone memory and the
+live model are saved to saves/live/ and picked up next time.
 
 Usage:
-    python stream.py                   # auto-loads latest checkpoint, normal speed
-    python stream.py --speed 2         # 2x game speed
-    python stream.py --check-interval 20  # check for new model every 20 seconds
+    python stream.py                       # resume the live run (or start one) and learn
+    python stream.py --fresh               # new game from init.state with a fresh model
+    python stream.py --watch-only          # just play the newest checkpoint, no learning
+    python stream.py --speed 2             # 2x game speed (audio gets choppy above 1x)
+
+Keys: S settings (aspect ratio, sprite set, fullscreen), M mute,
+F / F11 fullscreen, Q / Esc save and quit.  Settings live in settings.json.
 """
 
 import argparse
 import glob
+import json
 import os
+import random
 import time
 
-import cv2
+import gymnasium
 import numpy as np
-from pyboy import PyBoy
-from pyboy.utils import WindowEvent
 from stable_baselines3 import PPO
+from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.vec_env import DummyVecEnv
 
-from env.memory import (
-    MAP_ID, PLAYER_X, PLAYER_Y,
-    PARTY_COUNT, BATTLE_FLAG,
-    POKEDEX_OWNED_START, POKEDEX_SEEN_START,
-    read_badges, is_in_battle,
-    read_party_hp_fraction, read_party_level_sum,
-    read_party_pokemon, read_bcd, count_bits,
-    MONEY_0,
-)
-from env.guide import GameGuide
+from env import PokemonBlueEnv
+from env.pokemon_env import ACTIONS
+from train import PPO_KWARGS
+from viewer.audio import AudioOut
+from viewer.overlay import Overlay
+from viewer.settings import load_settings
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-ROM_PATH   = "pokemon_blue.gb"
-STATE_PATH = "init.state"
-FRAME_SKIP = 16           # actions per game second (matches training)
-TARGET_FPS = 60           # display frames per second
-FRAME_TIME = 1.0 / TARGET_FPS
+ROM_PATH    = "pokemon_blue.gb"
+STATE_PATH  = "init.state"
+SAVE_DIR    = os.path.join("saves", "live")
+FRAME_SKIP  = 16            # must match make_env() in train.py
+GB_FPS      = 59.7275       # Game Boy frame rate
 
-ACTIONS = ['up', 'down', 'left', 'right', 'a', 'b', 'start']
+# Live learning: smaller rollouts than train.py so updates come every ~2-3 min.
+LIVE_PPO = dict(PPO_KWARGS, n_steps=512, batch_size=128)
+LIVE_OVERRIDES = dict(n_steps=512, batch_size=128)
 
-PRESS = {
-    'up':    WindowEvent.PRESS_ARROW_UP,
-    'down':  WindowEvent.PRESS_ARROW_DOWN,
-    'left':  WindowEvent.PRESS_ARROW_LEFT,
-    'right': WindowEvent.PRESS_ARROW_RIGHT,
-    'a':     WindowEvent.PRESS_BUTTON_A,
-    'b':     WindowEvent.PRESS_BUTTON_B,
-    'start': WindowEvent.PRESS_BUTTON_START,
-}
-RELEASE = {
-    'up':    WindowEvent.RELEASE_ARROW_UP,
-    'down':  WindowEvent.RELEASE_ARROW_DOWN,
-    'left':  WindowEvent.RELEASE_ARROW_LEFT,
-    'right': WindowEvent.RELEASE_ARROW_RIGHT,
-    'a':     WindowEvent.RELEASE_BUTTON_A,
-    'b':     WindowEvent.RELEASE_BUTTON_B,
-    'start': WindowEvent.RELEASE_BUTTON_START,
-}
+# Random moves used to get unstuck: mostly walking, plus A/B to clear text and menus.
+UNSTICK_ACTIONS = [0, 1, 2, 3, 0, 1, 2, 3, 4, 5]
+UNSTICK_BURST = 40
+
+
+class Quit(Exception):
+    pass
+
 
 # ---------------------------------------------------------------------------
-# Map names
-# ---------------------------------------------------------------------------
-MAP_NAMES = {
-    0:  "Pallet Town",      1:  "Viridian City",    2:  "Pewter City",
-    3:  "Cerulean City",    4:  "Lavender Town",    5:  "Vermilion City",
-    6:  "Celadon City",     7:  "Fuchsia City",     8:  "Cinnabar Island",
-    9:  "Indigo Plateau",   10: "Saffron City",
-    12: "Route 1",          13: "Route 2",          14: "Route 3",
-    15: "Route 4",          16: "Route 5",          17: "Route 6",
-    18: "Route 7",          19: "Route 8",          20: "Route 9",
-    21: "Route 10",         22: "Route 11",         23: "Route 12",
-    24: "Route 13",         25: "Route 14",         26: "Route 15",
-    27: "Route 16",         28: "Route 17",         29: "Route 18",
-    33: "Route 22",         34: "Route 23",         35: "Route 24",
-    36: "Route 25",         37: "Red's House 1F",   38: "Red's House 2F",
-    39: "Blue's House",     40: "Oak's Lab",
-}
-
-# ---------------------------------------------------------------------------
-# Helpers
+# Checkpoints
 # ---------------------------------------------------------------------------
 
 def find_latest_checkpoint():
-    """Return (path, step_count) of the highest-step checkpoint, or (None, 0)."""
-    files = glob.glob("checkpoints/pokemon_blue_ppo_*_steps.zip")
+    """Return (path, step_count) of the highest-step background checkpoint, or (None, 0)."""
+    files = glob.glob(os.path.join("checkpoints", "pokemon_blue_ppo_*_steps.zip"))
     if not files:
-        final = "checkpoints/final_model.zip"
+        final = os.path.join("checkpoints", "final_model.zip")
         if os.path.exists(final):
             return final, -1
         return None, 0
@@ -96,209 +79,227 @@ def find_latest_checkpoint():
     def step_count(path):
         try:
             return int(os.path.basename(path).split("_steps")[0].rsplit("_", 1)[-1])
-        except Exception:
+        except ValueError:
             return 0
 
     latest = max(files, key=step_count)
     return latest, step_count(latest)
 
 
-def build_obs(pyboy, visited_tiles, tile_visit_count, guide, visited_maps):
-    """Build the same observation dict the training env produces (17 features)."""
-    mem = pyboy.memory
-
-    badges      = read_badges(mem)
-    party_count = mem[PARTY_COUNT]
-    hp_frac     = read_party_hp_fraction(mem)
-    level_sum   = read_party_level_sum(mem)
-    owned       = count_bits(mem, POKEDEX_OWNED_START, 19)
-    seen        = count_bits(mem, POKEDEX_SEEN_START, 19)
-    map_id      = mem[MAP_ID]
-    px          = mem[PLAYER_X]
-    py_         = mem[PLAYER_Y]
-    in_battle   = float(is_in_battle(mem))
-    unique      = len(visited_tiles)
-    lead        = read_party_pokemon(mem, 0) if party_count > 0 else {}
-    money       = read_bcd(mem, MONEY_0, 3)
-
-    # Keep guide state in sync with current game state (no reward needed here)
-    guide.update(mem[0xD356], visited_maps)
-
-    features = np.array([
-        badges / 8.0,
-        party_count / 6.0,
-        hp_frac,
-        lead.get("level", 0) / 100.0,
-        level_sum / 600.0,
-        owned / 151.0,
-        seen / 151.0,
-        map_id / 255.0,
-        px / 255.0,
-        py_ / 255.0,
-        in_battle,
-        min(unique / 2000.0, 1.0),
-        float(lead.get("status", 1) == 0),
-        lead.get("species", 0) / 151.0,
-        min(money / 999999.0, 1.0),
-        guide.progress,                   # [15] guide milestone progress [0,1]
-        guide.target_map_id / 255.0,      # [16] next target map hint
-    ], dtype=np.float32)
-
-    rgb    = np.array(pyboy.screen.image)
-    gray   = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    screen = cv2.resize(gray, (40, 36), interpolation=cv2.INTER_AREA)[:, :, np.newaxis]
-
-    return {"screen": screen, "memory_features": features}
+def check_compatible(model, path, env):
+    want = env.observation_space["memory_features"].shape
+    got = model.observation_space["memory_features"].shape
+    if got != want:
+        raise SystemExit(
+            f"Checkpoint {path} expects {got[0]} memory features but the env "
+            f"provides {want[0]}. It predates the current observation layout; "
+            "train a new model or start with --fresh."
+        )
 
 
-def read_stats(pyboy, visited_tiles):
-    mem = pyboy.memory
-    return {
-        "badges":    read_badges(mem),
-        "level_sum": read_party_level_sum(mem),
-        "owned":     count_bits(mem, POKEDEX_OWNED_START, 19),
-        "tiles":     len(visited_tiles),
-        "map_id":    mem[MAP_ID],
-        "in_battle": is_in_battle(mem),
-        "hp":        read_party_hp_fraction(mem),
-    }
+def fmt_steps(steps):
+    if steps >= 1_000_000:
+        return f"{steps / 1_000_000:.1f}M"
+    if steps >= 1000:
+        return f"{steps / 1000:.0f}k"
+    return str(steps)
 
 
-def build_heatmap(all_time_tile_count, current_map_id, player_x, player_y):
-    """Build a 340×400 exploration heatmap panel for the current map.
+# ---------------------------------------------------------------------------
+# Live plumbing
+# ---------------------------------------------------------------------------
 
-    Uses all-time visit counts (accumulated across all episodes since stream
-    started) so the map fills in gradually — giving a visual record of
-    everywhere the AI has ever been.
+class LiveEnv(gymnasium.Wrapper):
+    """Per-step hooks around the live env: dashboard, perf readout, autosave."""
 
-    Colour scale (INFERNO): black = never/rarely visited → purple → red →
-    orange → yellow/white = most visited.
-    """
-    PANEL_W = 340
-    PANEL_H = 400
-    MAP_PX   = 300   # pixel size of the heatmap square
+    def __init__(self, env, live):
+        super().__init__(env)
+        self.live = live
 
-    panel = np.zeros((PANEL_H, PANEL_W, 3), dtype=np.uint8)
-
-    # Header: map name
-    map_name = MAP_NAMES.get(current_map_id, f"Map ID {current_map_id}")
-    cv2.putText(panel, map_name, (8, 22),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
-
-    # Filter tiles to current map
-    map_tiles = {
-        (x, y): c
-        for (mid, x, y), c in all_time_tile_count.items()
-        if mid == current_map_id
-    }
-
-    if not map_tiles:
-        cv2.putText(panel, "Waiting for map data...", (30, 185),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (70, 70, 70), 1)
-    else:
-        xs = [x for x, y in map_tiles]
-        ys = [y for x, y in map_tiles]
-        min_x, max_x = min(xs), max(xs)
-        min_y, max_y = min(ys), max(ys)
-        w = max(max_x - min_x + 1, 1)
-        h = max(max_y - min_y + 1, 1)
-
-        # Build count grid and apply log scale (so sparse tiles are visible)
-        grid = np.zeros((h, w), dtype=np.float32)
-        for (x, y), c in map_tiles.items():
-            grid[y - min_y, x - min_x] = c
-        grid = np.log1p(grid)
-
-        norm = np.zeros_like(grid, dtype=np.uint8)
-        if grid.max() > 0:
-            norm = (grid / grid.max() * 255).astype(np.uint8)
-
-        colored = cv2.applyColorMap(norm, cv2.COLORMAP_INFERNO)
-
-        # Scale to fit MAP_PX square, preserving aspect ratio
-        scale = min(MAP_PX / w, MAP_PX / h)
-        dw = max(int(w * scale), 1)
-        dh = max(int(h * scale), 1)
-        scaled = cv2.resize(colored, (dw, dh), interpolation=cv2.INTER_NEAREST)
-
-        # Centre in panel below header
-        x_off = (PANEL_W - dw) // 2
-        y_off = 30 + (MAP_PX - dh) // 2
-        panel[y_off:y_off + dh, x_off:x_off + dw] = scaled
-
-        # White dot for current player position
-        if min_x <= player_x <= max_x and min_y <= player_y <= max_y:
-            dot_x = int((player_x - min_x) * scale) + x_off
-            dot_y = int((player_y - min_y) * scale) + y_off
-            dot_r = max(2, int(scale * 0.7))
-            cv2.circle(panel, (dot_x, dot_y), dot_r + 1, (0, 0, 0), -1)    # outline
-            cv2.circle(panel, (dot_x, dot_y), dot_r,     (255, 255, 255), -1)
-
-    # Footer stats
-    total_tiles = len(all_time_tile_count)
-    total_maps  = len({mid for mid, x, y in all_time_tile_count})
-    fy = MAP_PX + 38
-    cv2.putText(panel, f"Tiles explored (all-time): {total_tiles:,}", (8, fy),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.4, (160, 160, 160), 1)
-    cv2.putText(panel, f"Maps visited: {total_maps}", (8, fy + 18),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.4, (160, 160, 160), 1)
-
-    # Colourmap legend
-    legend = np.linspace(0, 255, PANEL_W - 20, dtype=np.uint8).reshape(1, -1)
-    legend_img = cv2.applyColorMap(legend, cv2.COLORMAP_INFERNO)[0]
-    panel[fy + 30:fy + 44, 10:PANEL_W - 10] = legend_img
-    cv2.putText(panel, "cold", (10, fy + 58),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.35, (90, 90, 90), 1)
-    cv2.putText(panel, "hot", (PANEL_W - 34, fy + 58),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.35, (90, 90, 90), 1)
-
-    return panel
+    def step(self, action):
+        self.live.before_step(int(action))
+        result = self.env.step(action)
+        self.live.after_step()
+        return result
 
 
-def build_frame(pyboy, stats, checkpoint_label, model_updated, action_name="", episode_step=0):
-    """Render the game + HUD into a display frame."""
-    rgb     = np.array(pyboy.screen.image)          # (144, 160, 3)
-    game    = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    game    = cv2.resize(game, (480, 432), interpolation=cv2.INTER_NEAREST)
+class Live:
+    """State shared by the frame loop, the env wrapper and the learning callback."""
 
-    # --- header bar ---
-    header = np.zeros((36, 480, 3), dtype=np.uint8)
+    def __init__(self, env, overlay, audio, args):
+        self.env, self.overlay, self.audio, self.args = env, overlay, audio, args
+        self.model = None
+        self.frame_time = 1.0 / (GB_FPS * args.speed) if args.speed > 0 else 0.0
+        self.next_frame = time.perf_counter()
+        self.perf = {"frames": 0, "steps": 0, "since": time.perf_counter()}
+        self.steps_since_save = 0
+        self.random_left = 0
+        self.learning = {"updates": 0, "learned": 0, "rewards": []}
 
-    # Red live dot
-    cv2.circle(header, (14, 18), 7, (0, 0, 220), -1)
-    cv2.putText(header, "LIVE", (26, 23),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+    # -- per frame -----------------------------------------------------
 
-    # Checkpoint label (right-aligned)
-    ckpt_text = checkpoint_label
-    (tw, _), _ = cv2.getTextSize(ckpt_text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
-    cv2.putText(header, ckpt_text, (480 - tw - 8, 23),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45,
-                (0, 255, 128) if model_updated else (180, 180, 180), 1)
+    def handle_input(self):
+        cmds = self.overlay.poll()
+        if "quit" in cmds:
+            raise Quit
+        if "mute" in cmds and self.audio:
+            self.audio.toggle_mute()
+            self.overlay.muted = self.audio.muted
 
-    # Model updated flash
-    if model_updated:
-        cv2.putText(header, "MODEL UPDATED", (90, 23),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 128), 1)
+    def on_frame(self):
+        self.perf["frames"] += 1
+        if self.audio:
+            self.audio.push(self.env.pyboy.sound.ndarray)
+        self.overlay.draw_frame()
+        self.handle_input()
+        if self.frame_time:
+            self.next_frame += self.frame_time
+            delay = self.next_frame - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            elif delay < -0.25:     # fell behind (learning update, window drag): resync
+                self.next_frame = time.perf_counter()
 
-    # --- footer bar ---
-    footer = np.zeros((50, 480, 3), dtype=np.uint8)
+    # -- per step ------------------------------------------------------
 
-    badge_str = f"Badges: {stats['badges']}/8"
-    level_str = f"Lv total: {stats['level_sum']}"
-    dex_str   = f"Dex: {stats['owned']}"
-    tile_str  = f"Tiles: {stats['tiles']}"
-    map_str   = f"Map: {stats['map_id']}"
-    status    = "BATTLE" if stats["in_battle"] else f"HP {int(stats['hp']*100)}%"
+    def next_forced_action(self):
+        """Random move while unsticking, else None (let the model decide)."""
+        a = self.args
+        if a.stuck_after and self.env.steps_since_new_tile >= a.stuck_after and self.random_left == 0:
+            self.random_left = UNSTICK_BURST
+            self.overlay.toast("Stuck for a while: trying random moves", (255, 210, 80))
+        if self.random_left > 0:
+            self.random_left -= 1
+            if self.random_left == 0:
+                self.env.steps_since_new_tile = 0
+            return random.choice(UNSTICK_ACTIONS)
+        return None
 
-    cv2.putText(footer, f"{badge_str}   {level_str}   {dex_str}", (8, 20),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1)
-    step_str = f"Step: {episode_step}/4096   Action: {action_name}"
-    cv2.putText(footer, f"{tile_str}   {map_str}   {status}   {step_str}", (8, 40),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.45,
-                (0, 200, 255) if stats["in_battle"] else (180, 180, 180), 1)
+    def before_step(self, action):
+        self.overlay.set_action(ACTIONS[action])
 
-    return np.vstack([header, game, footer])   # (518, 480, 3)
+    def after_step(self):
+        self.overlay.on_step()
+        self.steps_since_save += 1
+        if self.steps_since_save >= self.args.autosave_every:
+            self.save()
+        self.perf["steps"] += 1
+        elapsed = time.perf_counter() - self.perf["since"]
+        if elapsed >= 30:
+            fps = self.perf["frames"] / elapsed
+            apm = self.perf["steps"] / elapsed * 60
+            self.overlay.perf_text = f"{fps:.0f} fps · {apm:.0f} moves/min"
+            print(f"[perf] {fps:.1f} fps, {apm:.0f} moves/min, steps played {self.env.total_steps:,}")
+            self.perf.update(frames=0, steps=0, since=time.perf_counter())
+
+    # -- saving --------------------------------------------------------
+
+    def save(self):
+        d = self.args.save_dir
+        self.env.save_progress(d)
+        if self.model is not None and not self.args.watch_only:
+            self.model.save(os.path.join(d, "model.zip"))
+            with open(os.path.join(d, "learning.json"), "w") as f:
+                json.dump(self.learning, f)
+        self.overlay.last_save = time.time()
+        self.steps_since_save = 0
+
+    def load_learning_stats(self):
+        path = os.path.join(self.args.save_dir, "learning.json")
+        if os.path.exists(path):
+            with open(path) as f:
+                self.learning.update(json.load(f))
+        self.publish_learning()
+
+    def publish_learning(self, training_now=False):
+        self.overlay.learning = dict(self.learning, training_now=training_now,
+                                     model_steps=self.model.num_timesteps if self.model else 0)
+
+
+class LiveLearning(BaseCallback):
+    """Hooks into PPO.learn(): unstick moves, update banner, adopting background checkpoints."""
+
+    def __init__(self, live):
+        super().__init__()
+        self.live = live
+        self.last_check = time.time()
+        self.adopted = None
+
+    def _on_training_start(self):
+        live = self.live
+        policy = self.model.policy
+        original_forward = policy.forward
+
+        # Unstick moves are injected here (not in the env) so PPO records the
+        # move that was really made, with its probability under the policy.
+        def forward(obs, deterministic=False):
+            actions, values, log_prob = original_forward(obs, deterministic)
+            forced = live.next_forced_action()
+            if forced is not None:
+                actions = actions.clone().fill_(forced)
+                _, log_prob, _ = policy.evaluate_actions(obs, actions)
+            return actions, values, log_prob
+
+        policy.forward = forward
+
+    def _on_rollout_start(self):
+        live = self.live
+        live.publish_learning()
+        if time.time() - self.last_check < live.args.check_interval:
+            return
+        self.last_check = time.time()
+        path, steps = find_latest_checkpoint()
+        if path and path != self.adopted and steps > self.model.num_timesteps:
+            try:
+                self.model.set_parameters(path, device=self.model.device)
+            except Exception as e:
+                print(f"Could not adopt {path}: {e}")
+                self.adopted = path
+                return
+            self.adopted = path
+            self.model.num_timesteps = steps
+            live.overlay.set_model(f"Model: {fmt_steps(steps)} moves", flash=True)
+            live.overlay.toast("Switched to the newer model from train.py", (79, 209, 255))
+
+    def _on_step(self):
+        return True
+
+    def _on_rollout_end(self):
+        live = self.live
+        rewards = self.model.rollout_buffer.rewards
+        live.learning["rewards"] = (live.learning["rewards"] + [float(np.mean(rewards))])[-30:]
+        live.learning["updates"] += 1
+        live.learning["learned"] += int(rewards.size)
+        live.publish_learning(training_now=True)
+        live.overlay.draw_frame()          # show the "learning" banner during the update
+
+    def after_update(self):
+        live = self.live
+        live.publish_learning()
+        live.overlay.set_model(f"Model: {fmt_steps(self.model.num_timesteps)} moves", flash=False)
+
+
+class UpdateDone(BaseCallback):
+    """Fires once per rollout start, i.e. right after the previous PPO update."""
+
+    def __init__(self, learning_cb):
+        super().__init__()
+        self.cb = learning_cb
+        self.first = True
+
+    def _on_rollout_start(self):
+        if not self.first:
+            self.cb.after_update()
+            r = self.cb.live.learning["rewards"]
+            trend = ""
+            if len(r) >= 2:
+                trend = f" (avg reward {r[-1]:+.3f}, before {r[-2]:+.3f})"
+            self.cb.live.overlay.toast(
+                f"Learned from the last {self.model.n_steps} moves{trend}", (91, 227, 125))
+        self.first = False
+
+    def _on_step(self):
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -308,137 +309,147 @@ def build_frame(pyboy, stats, checkpoint_label, model_updated, action_name="", e
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--speed", type=float, default=1.0,
-                        help="Playback speed multiplier (1=normal, 2=2x, 0=unlimited)")
+                        help="Game speed (1 = real Game Boy speed, 0 = unlimited, no audio)")
+    parser.add_argument("--watch-only", action="store_true",
+                        help="Don't learn; just play the newest checkpoint (or --model)")
+    parser.add_argument("--model", type=str, default=None,
+                        help="Start from this checkpoint instead of the saved live model")
     parser.add_argument("--check-interval", type=float, default=30.0,
-                        help="Seconds between checkpoint checks (default 30)")
+                        help="Seconds between checks for a newer train.py checkpoint")
+    parser.add_argument("--autosave-every", type=int, default=500,
+                        help="Autosave every N moves (~2 min at 1x speed)")
+    parser.add_argument("--save-dir", type=str, default=SAVE_DIR)
+    parser.add_argument("--fresh", action="store_true",
+                        help="Start a new game from init.state (and, when learning, a fresh model)")
+    parser.add_argument("--mute", action="store_true")
+    parser.add_argument("--greedy", action="store_true",
+                        help="Watch-only: always take the model's top move instead of sampling")
+    parser.add_argument("--stuck-after", type=int, default=300,
+                        help="Moves without reaching a new tile before a burst of random "
+                             "moves is tried (0 = never)")
     args = parser.parse_args()
 
-    # Wait for a checkpoint to exist
-    print("Waiting for a checkpoint from train.py...")
-    current_path, current_steps = find_latest_checkpoint()
-    while current_path is None:
-        time.sleep(5)
-        current_path, current_steps = find_latest_checkpoint()
+    for path, name in [(ROM_PATH, "ROM"), (STATE_PATH, "initial save state")]:
+        if not os.path.exists(path):
+            raise SystemExit(f"ERROR: {name} not found at '{path}'.")
 
-    print(f"Loading: {current_path}")
-    model = PPO.load(current_path, device="cpu")
-
-    # Set up PyBoy
-    pyboy = PyBoy(ROM_PATH, window="null")
-    pyboy.set_emulation_speed(0)   # we throttle manually for exact FPS control
-
-    def reset_game():
-        with open(STATE_PATH, "rb") as f:
-            import io
-            pyboy.load_state(io.BytesIO(f.read()))
-        pyboy.tick(4, False)
-        return set(), {}   # visited_tiles, tile_visit_count
-
-    visited_tiles, tile_visit_count = reset_game()
-    episode_step = 0
-    MAX_EPISODE_STEPS = 4096   # match training episode length
-
-    # Guide + visited_maps — mirror the env's global state so obs[15-16] match
-    guide        = GameGuide()
-    visited_maps = set()
-
-    # All-time tile counts — never reset, accumulate across every episode
-    # so the heatmap shows the AI's full exploration history.
-    all_time_tile_count = {}
-
-    # OpenCV windows
-    cv2.namedWindow("Pokemon Blue AI", cv2.WINDOW_NORMAL)
-    cv2.resizeWindow("Pokemon Blue AI", 480, 518)
-    cv2.namedWindow("Exploration Map", cv2.WINDOW_NORMAL)
-    cv2.resizeWindow("Exploration Map", 340, 400)
-
-    last_check   = time.time()
-    model_flash  = 0.0   # timestamp of last model update (for flash effect)
-
-    if current_steps > 0:
-        ckpt_label = f"Checkpoint: {current_steps:,} steps"
+    use_audio = args.speed > 0
+    env = PokemonBlueEnv(
+        rom_path=ROM_PATH,
+        init_state_path=STATE_PATH,
+        max_steps=None,            # never truncate: the live run just keeps going
+        frame_skip=FRAME_SKIP,
+        live=True,
+        sound=use_audio,
+        continue_on_reset=True,    # a reset (PPO calls one at start) never reloads init.state
+        stuck_reset_tiles=0,
+    )
+    obs, _ = env.reset()
+    if not args.fresh and env.load_progress(args.save_dir):
+        print(f"Resumed live run from {args.save_dir} "
+              f"({env.total_steps:,} steps, milestone '{env.guide.milestone_name}').")
+        obs = env._get_obs()
     else:
-        ckpt_label = "Checkpoint: final model"
+        print("Starting a new live run from init.state.")
 
-    print(f"Streaming at {args.speed}x speed. Press Q in the window to quit.")
-    print(f"Checking for new checkpoints every {args.check_interval}s.")
+    overlay = Overlay(env, load_settings())
+    audio = AudioOut(env.pyboy.sound.sample_rate) if use_audio else None
+    if audio and args.mute:
+        audio.toggle_mute()
+    overlay.muted = bool(audio and audio.muted)
 
-    speed_multiplier = max(args.speed, 0.1)
+    live = Live(env, overlay, audio, args)
+    env.frame_callback = live.on_frame
 
     try:
-        while True:
-            # --- Check for a newer checkpoint ---
-            if time.time() - last_check > args.check_interval:
-                last_check = time.time()
-                new_path, new_steps = find_latest_checkpoint()
-                if new_path and new_steps != current_steps:
-                    print(f"New checkpoint: {new_path}")
-                    model         = PPO.load(new_path, device="cpu")
-                    current_path  = new_path
-                    current_steps = new_steps
-                    ckpt_label    = (f"Checkpoint: {new_steps:,} steps"
-                                     if new_steps > 0 else "Checkpoint: final model")
-                    model_flash   = time.time()
-
-            model_updated = (time.time() - model_flash) < 3.0
-
-            # --- Get AI action ---
-            obs          = build_obs(pyboy, visited_tiles, tile_visit_count, guide, visited_maps)
-            action, _    = model.predict(obs, deterministic=False)  # sample like training does
-            btn          = ACTIONS[int(action)]
-            stats        = read_stats(pyboy, visited_tiles)
-
-            # Update visited tiles (episode + all-time) and global map set
-            mem  = pyboy.memory
-            tile = (mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y])
-            visited_tiles.add(tile)
-            visited_maps.add(mem[MAP_ID])
-            tile_visit_count[tile]      = tile_visit_count.get(tile, 0) + 1
-            all_time_tile_count[tile]   = all_time_tile_count.get(tile, 0) + 1
-
-            # --- Execute action one frame at a time for smooth display ---
-            for frame_num in range(FRAME_SKIP):
-                t_start = time.perf_counter()
-
-                if frame_num == 0:
-                    pyboy.send_input(PRESS[btn])
-                if frame_num == 8:
-                    pyboy.send_input(RELEASE[btn])
-
-                pyboy.tick(1, True)   # render=True keeps screen buffer fresh
-
-                display = build_frame(pyboy, stats, ckpt_label, model_updated, btn, episode_step)
-                cv2.imshow("Pokemon Blue AI", display)
-
-                # Update the exploration map once per action (last frame only)
-                if frame_num == FRAME_SKIP - 1:
-                    heatmap = build_heatmap(
-                        all_time_tile_count,
-                        mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y],
-                    )
-                    cv2.imshow("Exploration Map", heatmap)
-
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord('q'), 27):   # Q or ESC
-                    raise KeyboardInterrupt
-
-                # Throttle to target FPS scaled by speed multiplier
-                elapsed = time.perf_counter() - t_start
-                sleep   = (FRAME_TIME / speed_multiplier) - elapsed
-                if sleep > 0:
-                    time.sleep(sleep)
-
-            episode_step += 1
-            if episode_step >= MAX_EPISODE_STEPS:
-                visited_tiles, tile_visit_count = reset_game()
-                episode_step = 0
-
-    except KeyboardInterrupt:
+        if args.watch_only:
+            watch(live, obs)
+        else:
+            learn(live)
+    except (Quit, KeyboardInterrupt):
         pass
+    finally:
+        live.save()
+        print(f"Saved live run to {args.save_dir} ({env.total_steps:,} steps).")
+        if audio:
+            audio.close()
+        overlay.close()
+        env.close()
 
-    cv2.destroyAllWindows()
-    pyboy.stop()
-    print("Stream ended.")
+
+def learn(live):
+    args, env, overlay = live.args, live.env, live.overlay
+    vec_env = DummyVecEnv([lambda: LiveEnv(env, live)])
+    live_path = os.path.join(args.save_dir, "model.zip")
+
+    if args.model:
+        source = args.model
+    elif os.path.exists(live_path) and not args.fresh:
+        source = live_path
+    else:
+        source, _steps = find_latest_checkpoint()
+        if args.fresh:
+            source = None
+
+    if source:
+        print(f"Learning live, starting from {source}")
+        model = PPO.load(source, env=vec_env, device="auto", **LIVE_OVERRIDES)
+        check_compatible(model, source, env)
+        if source == live_path:
+            live.load_learning_stats()
+    else:
+        print("Learning live from scratch (no checkpoint yet).")
+        model = PPO("MultiInputPolicy", vec_env, device="auto", verbose=0, **LIVE_PPO)
+    live.model = model
+    live.publish_learning()
+    overlay.set_model(f"Model: {fmt_steps(model.num_timesteps)} moves", flash=False)
+
+    cb = LiveLearning(live)
+    model.learn(
+        total_timesteps=10 ** 12,          # effectively forever; Q / closing the window stops it
+        callback=[cb, UpdateDone(cb)],
+        reset_num_timesteps=False,
+    )
+
+
+def watch(live, obs):
+    """Play a checkpoint without learning (the old behaviour)."""
+    args, env, overlay = live.args, live.env, live.overlay
+    overlay.learning = None
+    if args.model:
+        model_path, model_steps = args.model, -1
+    else:
+        print("Waiting for a checkpoint from train.py...")
+        model_path, model_steps = find_latest_checkpoint()
+        while model_path is None:
+            overlay.draw_waiting("Waiting for a checkpoint from train.py...")
+            live.handle_input()
+            time.sleep(0.2)
+            model_path, model_steps = find_latest_checkpoint()
+    print(f"Loading: {model_path}")
+    model = PPO.load(model_path, device="cpu")
+    check_compatible(model, model_path, env)
+    live.model = model
+    overlay.set_model(f"Model: {fmt_steps(max(model.num_timesteps, model_steps))} moves", flash=False)
+
+    last_check = time.time()
+    while True:
+        if not args.model and time.time() - last_check > args.check_interval:
+            last_check = time.time()
+            new_path, new_steps = find_latest_checkpoint()
+            if new_path and (new_path, new_steps) != (model_path, model_steps):
+                print(f"New checkpoint: {new_path}")
+                model = PPO.load(new_path, device="cpu")
+                check_compatible(model, new_path, env)
+                model_path, model_steps = new_path, new_steps
+                overlay.set_model(f"Model: {fmt_steps(new_steps)} moves", flash=True)
+
+        action, _ = model.predict(obs, deterministic=args.greedy)
+        forced = live.next_forced_action()
+        action = int(action) if forced is None else forced
+        live.before_step(action)
+        obs, _reward, _term, _trunc, _info = env.step(action)
+        live.after_step()
 
 
 if __name__ == "__main__":

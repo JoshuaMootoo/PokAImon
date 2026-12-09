@@ -16,6 +16,15 @@ checkpoints/
 checkpoints_old/
 *.zip
 
+# --- Pokemon sprites (Nintendo artwork, fetched by setup_sprites.py) ---
+assets/sprites/
+
+# --- Viewer settings (per machine) ---
+settings.json
+
+# --- Live run saves (game state + exploration memory) ---
+saves/
+
 # --- TensorBoard logs ---
 logs/
 

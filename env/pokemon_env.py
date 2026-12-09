@@ -1,4 +1,6 @@
 import io
+import json
+import os
 import numpy as np
 import cv2
 import gymnasium
@@ -10,7 +12,7 @@ from .memory import (
     MAP_ID, PLAYER_X, PLAYER_Y,
     PARTY_COUNT, BATTLE_FLAG,
     POKEDEX_OWNED_START, POKEDEX_SEEN_START,
-    read_badges, is_in_battle,
+    BADGES, read_badges, is_in_battle,
     read_party_hp_fraction, read_party_level_sum, read_party_xp_total,
     read_party_pokemon, read_bcd, count_bits,
     MONEY_0, PARTY_ADDRS, OFF_SPECIES, OFF_STATUS,
@@ -49,6 +51,21 @@ class PokemonBlueEnv(gymnasium.Env):
 
     Action space:
         Discrete(7): up / down / left / right / a / b / start
+
+    Training vs live play:
+        Training (default) runs headless, silent and as fast as possible.
+        Live play (live=True, usually with sound=True) ticks one frame at a
+        time, rendering and sampling audio every frame, and calls
+        frame_callback after each one so a viewer can draw it and pace it.
+        max_steps=None means the episode never truncates.
+
+    continue_on_reset:
+        When True, reset() keeps playing from the current game state instead
+        of reloading the starting save state (the first reset always loads it).
+        Episode boundaries then only mark PPO update points, so the game itself
+        never "jumps back" to Pallet Town.  If an episode visited fewer than
+        stuck_reset_tiles distinct tiles the env is assumed stuck and restarts
+        from the save state.
     """
 
     metadata = {"render_modes": ["rgb_array", "human"]}
@@ -57,7 +74,7 @@ class PokemonBlueEnv(gymnasium.Env):
         self,
         rom_path: str,
         init_state_path: str,
-        max_steps: int = 2048,
+        max_steps: int | None = 2048,
         frame_skip: int = 24,
         screen_size: tuple = (36, 40),   # (height, width)
         render_mode: str = "rgb_array",
@@ -70,6 +87,10 @@ class PokemonBlueEnv(gymnasium.Env):
         battle_step_reward: float = 0.02,
         xp_reward_scale: float = 0.001,
         money_reward_scale: float = 0.0005,
+        live: bool = False,
+        sound: bool = False,
+        continue_on_reset: bool = False,
+        stuck_reset_tiles: int = 10,
     ):
         super().__init__()
 
@@ -93,9 +114,21 @@ class PokemonBlueEnv(gymnasium.Env):
         with open(init_state_path, "rb") as f:
             self.init_state_bytes = f.read()
 
-        # Create PyBoy instance (always headless; rendering done via screen.image)
-        self.pyboy = PyBoy(rom_path, window="null")
-        self.pyboy.set_emulation_speed(0)  # run as fast as possible
+        self.live = live
+        self.continue_on_reset = continue_on_reset
+        self.stuck_reset_tiles = stuck_reset_tiles
+        self._has_loaded_state = False
+        # Optional hook called after every emulated frame in live mode
+        # (draw the frame, queue its audio, pace to real time).  fn() -> None
+        self.frame_callback = None
+        self.total_steps: int = 0   # steps across all episodes / sessions
+        self.whiteouts: int = 0     # times the whole party has fainted (persisted)
+        self._wiped = False
+
+        # Always headless and unthrottled: a live viewer draws the screen,
+        # plays the audio and paces frames itself via frame_callback.
+        self.pyboy = PyBoy(rom_path, window="null", sound_emulated=sound)
+        self.pyboy.set_emulation_speed(0)
 
         # Spaces
         # memory_features is 17 elements:
@@ -139,11 +172,19 @@ class PokemonBlueEnv(gymnasium.Env):
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
 
-        state_buf = io.BytesIO(self.init_state_bytes)
-        self.pyboy.load_state(state_buf)
-
-        # Tick a few frames to let the game stabilise after state load
-        self.pyboy.tick(4, False)
+        options = options or {}
+        looks_stuck = len(self.visited_tiles) < self.stuck_reset_tiles
+        keep_playing = (
+            self.continue_on_reset
+            and self._has_loaded_state
+            and not looks_stuck
+            and not options.get("from_start", False)
+        )
+        if not keep_playing:
+            self.pyboy.load_state(io.BytesIO(self.init_state_bytes))
+            self._has_loaded_state = True
+            # Tick a few frames to let the game stabilise after state load
+            self.pyboy.tick(4, False)
 
         # Reset per-episode trackers.
         # NOTE: tile_visit_count, visited_maps, and guide state are intentionally
@@ -154,6 +195,12 @@ class PokemonBlueEnv(gymnasium.Env):
         self.guide.reset()  # no-op by design; call kept for interface clarity
         self.current_step = 0
         self.steps_since_new_tile = 0
+        self._sync_trackers()
+
+        return self._get_obs(), {}
+
+    def _sync_trackers(self):
+        """Snapshot game-state counters so rewards are measured from here."""
         self.prev_badges = read_badges(self.pyboy.memory)
         self.prev_level_sum = read_party_level_sum(self.pyboy.memory)
         self.prev_pokedex_count = count_bits(self.pyboy.memory, POKEDEX_OWNED_START, 19)
@@ -162,8 +209,6 @@ class PokemonBlueEnv(gymnasium.Env):
         self.xp_at_battle_start = self.prev_xp_total
         self.prev_money = read_bcd(self.pyboy.memory, MONEY_0, 3)
 
-        return self._get_obs(), {}
-
     def step(self, action: int):
         self._press_action(action)
 
@@ -171,8 +216,14 @@ class PokemonBlueEnv(gymnasium.Env):
         reward = self._compute_reward()
 
         self.current_step += 1
+        self.total_steps += 1
+        mem = self.pyboy.memory
+        wiped = mem[PARTY_COUNT] > 0 and read_party_hp_fraction(mem) == 0.0
+        if wiped and not self._wiped:
+            self.whiteouts += 1
+        self._wiped = wiped
         terminated = False
-        truncated = self.current_step >= self.max_steps
+        truncated = self.max_steps is not None and self.current_step >= self.max_steps
 
         info = {
             "visited_tiles": len(self.visited_tiles),
@@ -181,6 +232,7 @@ class PokemonBlueEnv(gymnasium.Env):
             "pokedex": self.prev_pokedex_count,
             "guide_milestone": self.guide.milestone_index,
             "guide_name": self.guide.milestone_name,
+            "whiteouts": self.whiteouts,
         }
         return obs, reward, terminated, truncated, info
 
@@ -195,6 +247,65 @@ class PokemonBlueEnv(gymnasium.Env):
         self.pyboy.stop()
 
     # ------------------------------------------------------------------
+    # Save / resume (live play)
+    # ------------------------------------------------------------------
+
+    def save_progress(self, directory: str) -> None:
+        """Write the emulator state plus exploration/guide memory to disk.
+
+        Files are written to a temp name and swapped in, so a crash mid-save
+        never leaves a half-written save behind.  The previous save is kept
+        as *.bak.
+        """
+        os.makedirs(directory, exist_ok=True)
+        state_path = os.path.join(directory, "game.state")
+        meta_path = os.path.join(directory, "progress.json")
+
+        buf = io.BytesIO()
+        self.pyboy.save_state(buf)
+        meta = {
+            "total_steps": self.total_steps,
+            "whiteouts": self.whiteouts,
+            "visited_maps": sorted(int(m) for m in self.visited_maps),
+            "tile_visit_count": [[int(m), int(x), int(y), int(c)]
+                                 for (m, x, y), c in self.tile_visit_count.items()],
+            "guide": self.guide.state_dict(),
+        }
+
+        for path, data, mode in ((state_path, buf.getvalue(), "wb"),
+                                 (meta_path, json.dumps(meta), "w")):
+            tmp = path + ".tmp"
+            with open(tmp, mode) as f:
+                f.write(data)
+            if os.path.exists(path):
+                os.replace(path, path + ".bak")
+            os.replace(tmp, path)
+
+    def load_progress(self, directory: str) -> bool:
+        """Resume from save_progress() output.  Returns False if none exists."""
+        state_path = os.path.join(directory, "game.state")
+        meta_path = os.path.join(directory, "progress.json")
+        if not (os.path.exists(state_path) and os.path.exists(meta_path)):
+            return False
+
+        with open(state_path, "rb") as f:
+            self.pyboy.load_state(io.BytesIO(f.read()))
+        with open(meta_path) as f:
+            meta = json.load(f)
+
+        self._has_loaded_state = True
+        self.total_steps = meta.get("total_steps", 0)
+        self.whiteouts = meta.get("whiteouts", 0)
+        self.visited_maps = set(meta.get("visited_maps", []))
+        self.tile_visit_count = {(m, x, y): c
+                                 for m, x, y, c in meta.get("tile_visit_count", [])}
+        self.guide.load_state_dict(meta.get("guide", {}))
+        self.pyboy.tick(1, True)
+        self._sync_trackers()
+        self.prev_battle_flag = self.pyboy.memory[BATTLE_FLAG]
+        return True
+
+    # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
@@ -205,10 +316,22 @@ class PokemonBlueEnv(gymnasium.Env):
         """
         btn = ACTIONS[action_idx]
         self.pyboy.send_input(PRESS[btn])
-        self.pyboy.tick(8, False)
+        self._tick(8, render=False)
         self.pyboy.send_input(RELEASE[btn])
-        self.pyboy.tick(self.frame_skip - 9, False)  # all but last frame headless
-        self.pyboy.tick(1, True)                     # final frame updates screen buffer
+        self._tick(self.frame_skip - 9, render=False)  # all but last frame headless
+        self._tick(1, render=True)                     # final frame updates screen buffer
+
+    def _tick(self, frames: int, render: bool):
+        if not self.live:
+            self.pyboy.tick(frames, render)
+            return
+        # Live: one frame at a time so every frame is rendered and its audio
+        # sampled (PyBoy only samples sound on the last frame of a
+        # multi-frame tick).
+        for _ in range(frames):
+            self.pyboy.tick(1, True, True)
+            if self.frame_callback is not None:
+                self.frame_callback()
 
     def _get_obs(self) -> dict:
         return {
@@ -225,7 +348,7 @@ class PokemonBlueEnv(gymnasium.Env):
         return resized[:, :, np.newaxis]  # (H, W, 1)
 
     def _get_memory_features(self) -> np.ndarray:
-        """Build a 16-element float32 observation vector from game memory."""
+        """Build a 17-element float32 observation vector from game memory."""
         mem = self.pyboy.memory
 
         badges      = read_badges(mem)
@@ -325,7 +448,7 @@ class PokemonBlueEnv(gymnasium.Env):
         # walkthrough milestone and fires a large one-time bonus reward when
         # a milestone is first reached.  This creates a clear reward signal
         # aligned with actual game progression (gyms, story gates, etc.).
-        guide_bonus = self.guide.update(badges, self.visited_maps)
+        guide_bonus = self.guide.update(mem[BADGES], self.visited_maps)
         if guide_bonus > 0:
             reward += guide_bonus
 
