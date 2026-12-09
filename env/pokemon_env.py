@@ -18,6 +18,8 @@ from .memory import (
     MONEY_0, PARTY_ADDRS, OFF_SPECIES, OFF_STATUS,
 )
 from .guide import GameGuide
+from .maps import map_name
+from . import tiles as T
 
 ACTIONS = ['up', 'down', 'left', 'right', 'a', 'b', 'start']
 
@@ -48,6 +50,11 @@ class PokemonBlueEnv(gymnasium.Env):
         "screen"         — (36, 40, 1) uint8 grayscale downscaled Game Boy screen
         "memory_features"— (17,) float32 normalised game-state vector
                            [0-14] game state, [15] guide progress, [16] target map
+        "tiles"          — (10, 9, 9) float32 map around the player (tile_obs=True):
+                           one plane per tile type (walkable, wall, grass, water,
+                           ledge, warp, sign, cut tree, NPC) plus a plane that is
+                           1 for squares never stood on and fades with visits.
+                           All zeros in battle.  See env/tiles.py.
 
     Action space:
         Discrete(7): up / down / left / right / a / b / start
@@ -91,6 +98,7 @@ class PokemonBlueEnv(gymnasium.Env):
         sound: bool = False,
         continue_on_reset: bool = False,
         stuck_reset_tiles: int = 10,
+        tile_obs: bool = True,
     ):
         super().__init__()
 
@@ -135,11 +143,7 @@ class PokemonBlueEnv(gymnasium.Env):
         #   [0-14]  game-state scalars (unchanged)
         #   [15]    guide progress  — normalised milestone index from GameGuide
         #   [16]    guide target    — next target map ID / 255.0
-        H, W = screen_size
-        self.observation_space = spaces.Dict({
-            "screen": spaces.Box(low=0, high=255, shape=(H, W, 1), dtype=np.uint8),
-            "memory_features": spaces.Box(low=0.0, high=1.0, shape=(17,), dtype=np.float32),
-        })
+        self.set_tile_obs(tile_obs)
         self.action_space = spaces.Discrete(len(ACTIONS))
 
         # Guide agent — persists across episodes; tracks game progression
@@ -149,6 +153,10 @@ class PokemonBlueEnv(gymnasium.Env):
         # Episode tracking (initialised properly in reset())
         self.visited_tiles: set = set()
         self.tile_visit_count: dict = {}   # tile -> visit count (for count-based reward)
+        # What every square seen so far is (walkable, wall, grass, ...), per
+        # map.  Persists across episodes and is saved with the live run.
+        self.tile_map = T.TileMap()
+        self.view = None                   # last read_view(): squares on screen
         # visited_maps is intentionally NOT reset between episodes — each map_id
         # can only ever award the +2.0 new-map bonus ONCE across the entire
         # training run.  This prevents the agent from farming the same
@@ -246,6 +254,25 @@ class PokemonBlueEnv(gymnasium.Env):
     def close(self):
         self.pyboy.stop()
 
+    def set_tile_obs(self, on: bool) -> None:
+        """Include the "tiles" map in observations or not.  Models trained
+        before it existed need it off; call before wrapping the env."""
+        self.tile_obs = on
+        H, W = self.screen_size
+        obs = {
+            "screen": spaces.Box(low=0, high=255, shape=(H, W, 1), dtype=np.uint8),
+            "memory_features": spaces.Box(low=0.0, high=1.0, shape=(17,), dtype=np.float32),
+        }
+        if on:
+            obs["tiles"] = spaces.Box(low=0.0, high=1.0,
+                                      shape=(T.OBS_CHANNELS, T.OBS_SIZE, T.OBS_SIZE),
+                                      dtype=np.float32)
+        self.observation_space = spaces.Dict(obs)
+
+    def tile_log_json(self) -> dict:
+        """The per-map tile log in its saved (readable) form."""
+        return self.tile_map.to_json(map_name)
+
     # ------------------------------------------------------------------
     # Save / resume (live play)
     # ------------------------------------------------------------------
@@ -272,8 +299,10 @@ class PokemonBlueEnv(gymnasium.Env):
             "guide": self.guide.state_dict(),
         }
 
+        tiles_path = os.path.join(directory, "tile_map.json")
         for path, data, mode in ((state_path, buf.getvalue(), "wb"),
-                                 (meta_path, json.dumps(meta), "w")):
+                                 (meta_path, json.dumps(meta), "w"),
+                                 (tiles_path, json.dumps(self.tile_log_json(), indent=1), "w")):
             tmp = path + ".tmp"
             with open(tmp, mode) as f:
                 f.write(data)
@@ -300,6 +329,10 @@ class PokemonBlueEnv(gymnasium.Env):
         self.tile_visit_count = {(m, x, y): c
                                  for m, x, y, c in meta.get("tile_visit_count", [])}
         self.guide.load_state_dict(meta.get("guide", {}))
+        tiles_path = os.path.join(directory, "tile_map.json")
+        if os.path.exists(tiles_path):
+            with open(tiles_path) as f:
+                self.tile_map = T.TileMap.from_json(json.load(f))
         self.pyboy.tick(1, True)
         self._sync_trackers()
         self.prev_battle_flag = self.pyboy.memory[BATTLE_FLAG]
@@ -334,10 +367,44 @@ class PokemonBlueEnv(gymnasium.Env):
                 self.frame_callback()
 
     def _get_obs(self) -> dict:
-        return {
+        self._update_tiles()
+        obs = {
             "screen": self._get_screen_obs(),
             "memory_features": self._get_memory_features(),
         }
+        if self.tile_obs:
+            obs["tiles"] = T.local_obs(self.view, self._novelty())
+        return obs
+
+    def _update_tiles(self) -> None:
+        """Read what is on screen and add it to the per-map tile log.
+
+        In battle the view is cleared.  During text boxes, menus or mid-step
+        the screen buffer isn't the plain map, so the last good view is kept.
+        """
+        mem = self.pyboy.memory
+        if not T.overworld_visible(mem):
+            self.view = None
+            return
+        if not T.overworld_settled(mem):
+            return
+        view = T.read_view(mem)
+        if self.tile_map.record(mem, view):
+            self.view = view
+
+    def _novelty(self) -> np.ndarray:
+        """1 / sqrt(1 + times stood on) for each square of the 9x9 window."""
+        mem = self.pyboy.memory
+        m, px, py = mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y]
+        r = T.OBS_RADIUS
+        out = np.ones((T.OBS_SIZE, T.OBS_SIZE), dtype=np.float32)
+        counts = self.tile_visit_count
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                c = counts.get((m, px + dx, py + dy), 0)
+                if c:
+                    out[dy + r, dx + r] = 1.0 / np.sqrt(1 + c)
+        return out
 
     def _get_screen_obs(self) -> np.ndarray:
         """Capture Game Boy screen, convert to grayscale, resize to screen_size."""
