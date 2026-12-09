@@ -34,6 +34,8 @@ from env.memory import (
     POKEDEX_OWNED_START, count_bits, read_bcd, read_party_pokemon,
 )
 from env import tiles
+from env import battle as battle_mod
+from env.xp import GrowthRates
 from env import ui as ui_mod
 from env.species import TYPE_NAMES, species_dex, species_name
 from viewer.settings import ASPECT_RATIOS, save_settings
@@ -107,6 +109,8 @@ TYPE_COLORS = {
 
 MILESTONE_TITLES = {
     "start": "Setting off from Pallet Town",
+    "got_parcel": "Got Oak's Parcel",
+    "parcel_delivered": "Parcel delivered to Oak",
     "mt_moon": "Mt. Moon",
     "elite_four": "The Elite Four",
     "hall_of_fame": "Hall of Fame!",
@@ -123,6 +127,7 @@ UI_COLORS = {
     ui_mod.BATTLE_TEXT: (110, 45, 55), ui_mod.NAMING: (120, 90, 20),
 }
 UI_MENU_COLOR = (120, 90, 20)
+XP_BLUE = (80, 170, 255)
 
 
 def milestone_title(key: str) -> str:
@@ -200,6 +205,8 @@ class Overlay:
         self.perf_text = ""
         self.learning = None             # dict from stream.Live, None when watch-only
         self.muted = False
+        self.audio = None                # viewer.audio.AudioOut, for the volume setting
+        self.growth = GrowthRates.from_file(env.rom_path)
         self.toasts = []                 # [(text, color, created)]
         self.panel = None
         self.under = None
@@ -398,15 +405,16 @@ class Overlay:
             ("Aspect ratio", self.settings["aspect"], None),
             ("Pokémon sprites", SPRITE_SETS[key][1], note),
             ("Fullscreen", "On" if self.settings["fullscreen"] else "Off", None),
+            ("Volume", f"{self.settings['volume']}%", None),
         ]
 
     def _settings_key(self, key):
         if key in (pygame.K_s, pygame.K_ESCAPE):
             self.settings_open = False
         elif key == pygame.K_UP:
-            self.settings_row = (self.settings_row - 1) % 3
+            self.settings_row = (self.settings_row - 1) % len(self._settings_rows())
         elif key == pygame.K_DOWN:
-            self.settings_row = (self.settings_row + 1) % 3
+            self.settings_row = (self.settings_row + 1) % len(self._settings_rows())
         elif key == pygame.K_LEFT:
             self._change_setting(self.settings_row, -1)
         elif key == pygame.K_RIGHT:
@@ -447,7 +455,15 @@ class Overlay:
         elif row == 2:
             self._set_fullscreen(not self.settings["fullscreen"])
             return
+        elif row == 3:
+            vol = min(100, max(0, self.settings["volume"] + 10 * delta))
+            self.settings["volume"] = vol
+            self.apply_volume()
         save_settings(self.settings)
+
+    def apply_volume(self) -> None:
+        if self.audio is not None:
+            self.audio.volume = self.settings["volume"] / 100.0
 
     def _set_fullscreen(self, on):
         if on:
@@ -484,7 +500,7 @@ class Overlay:
         shade = pygame.Surface(canvas.get_size(), pygame.SRCALPHA)
         shade.fill((5, 7, 14, 170))
         canvas.blit(shade, (0, 0))
-        w, h = 600, 300
+        w, h = 600, 362
         x = (canvas.get_width() / self.k - w) / 2
         y = (DESIGN_H - h) / 2
         box = self.R(x, y, w, h)
@@ -754,8 +770,11 @@ class Overlay:
         # What the UI shows: "Battle menu: FIGHT", "Text: press A", ...
         ui = self.env.ui
         label = ui.label()
-        if len(label) > 28:
-            label = label[:27] + "…"
+        if ui.state == ui_mod.BATTLE_MOVES and 0 <= ui.cursor < len(self.env.moves):
+            # What the highlighted move does: "Water Gun · 40 pow · super"
+            label = battle_mod.describe(self.env.moves[ui.cursor]) or label
+        if len(label) > 34:
+            label = label[:33] + "…"
         color = UI_COLORS.get(ui.state, UI_MENU_COLOR)
         if ui.waiting:
             color = (150, 120, 30)
@@ -830,8 +849,16 @@ class Overlay:
         card = self._card(W, S(150))
         self._label(card, f"Milestone {g.milestone_index} of {NUM_MILESTONES - 1}", (S(18), S(12)))
         card.blit(self.font(24, True).render(milestone_title(g.milestone_name), True, TEXT), (S(18), S(27)))
-        card.blit(self.font(15).render(f"Heading for  {map_name(g.target_map_id)}", True, ACCENT),
-                  (S(18), S(58)))
+        heading = f"Heading for  {map_name(g.target_map_id)}"
+        route = self.env.route_text()
+        if route and not route.startswith(map_name(g.target_map_id)):
+            heading += f"   ·   next: {route}"
+        elif route:
+            heading = f"Heading for  {route}"
+        hf = self.font(15)
+        while hf.size(heading)[0] > W - S(36) and len(heading) > 10:
+            heading = heading[:-2]
+        card.blit(hf.render(heading, True, ACCENT), (S(18), S(58)))
         bar = pygame.Rect(S(18), S(84), W - S(36), max(4, S(8)))
         self._bar(card, bar, max(g.progress, 0.01), GOLD)
         for i in range(1, NUM_MILESTONES - 1):
@@ -943,7 +970,8 @@ class Overlay:
                 break
         hp = self.font(11).render(f"{mon['cur_hp']}/{mon['max_hp']}", True, MUTED)
         chip_h = self.font(11).get_height() + S(6)
-        block = name.get_height() + S(4) + chip_h + S(8) + max(S(7), hp.get_height())
+        xp_h = max(2, S(4))
+        block = name.get_height() + S(4) + chip_h + S(8) + max(S(7), hp.get_height()) + S(5) + xp_h
         y0 = r.top + max(S(4), (r.height - block) // 2)
         card.blit(name, (x, y0))
         lv_x = right - lv.get_width()
@@ -981,6 +1009,13 @@ class Overlay:
         bar = pygame.Rect(x, hp_y - max(3, S(7)) // 2, right - x - hp.get_width() - S(8), max(3, S(7)))
         self._bar(card, bar, frac, _hp_color(frac))
         card.blit(hp, (right - hp.get_width(), hp_y - hp.get_height() // 2))
+
+        # XP bar: progress from this level to the next
+        xp_frac = self.growth.level_progress(mon["species"], mon["level"], mon["xp"])
+        xp_bar = pygame.Rect(x, bar.bottom + S(5), bar.width, xp_h)
+        self._bar(card, xp_bar, xp_frac, XP_BLUE)
+        xp_txt = self.font(10).render("XP", True, XP_BLUE)
+        card.blit(xp_txt, (right - hp.get_width(), xp_bar.centery - xp_txt.get_height() // 2))
 
     def _map_card(self, panel, x, y, w, h):
         """What every square of the current area is, as far as the AI has seen.

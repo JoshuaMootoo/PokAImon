@@ -208,6 +208,7 @@ class TileMap:
 
     def __init__(self):
         self.maps: dict[int, np.ndarray] = {}
+        self.version = 0     # bumped whenever a stored square changes
 
     def __len__(self):
         return sum(int((g != UNKNOWN).sum()) for g in self.maps.values())
@@ -230,6 +231,7 @@ class TileMap:
         if grid is None or grid.shape != (h, w):
             grid = self._resized(grid, h, w)
             self.maps[map_id] = grid
+            self.version += 1
         px, py = mem[W_X_COORD], mem[W_Y_COORD]
         x0, y0 = px - PLAYER_COL, py - PLAYER_ROW
         # Clip the view to the map's bounds (beyond them are border blocks or
@@ -242,7 +244,9 @@ class TileMap:
         old = grid[y0 + r0:y0 + r1, x0 + c0:x0 + c1]
         npc = patch == NPC
         patch[npc] = old[npc]          # keep what we knew under an NPC
-        grid[y0 + r0:y0 + r1, x0 + c0:x0 + c1] = patch
+        if not np.array_equal(old, patch):
+            grid[y0 + r0:y0 + r1, x0 + c0:x0 + c1] = patch
+            self.version += 1
         return True
 
     @staticmethod

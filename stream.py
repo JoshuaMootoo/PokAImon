@@ -20,7 +20,7 @@ Usage:
     python stream.py --watch-only          # just play the newest checkpoint, no learning
     python stream.py --speed 2             # 2x game speed (audio gets choppy above 1x)
 
-Keys: S settings (aspect ratio, sprite set, fullscreen), M mute,
+Keys: S settings (aspect ratio, sprite set, fullscreen, volume), M mute,
 F / F11 fullscreen, Q / Esc save and quit.  Settings live in settings.json.
 """
 
@@ -100,6 +100,9 @@ def match_layout(env, path):
     if "ui" not in keys:
         print(f"{path} was trained without the menu/UI state in its observation; "
               "it plays without it (the UI state is still shown).")
+    if "battle" not in keys or "world" not in keys:
+        print(f"{path} was trained without move knowledge / the world route in its "
+              "observation; it plays without them.  Start with --fresh for a model that sees them.")
 
 
 def check_compatible(model, path, env):
@@ -408,6 +411,8 @@ def main():
     if audio and args.mute:
         audio.toggle_mute()
     overlay.muted = bool(audio and audio.muted)
+    overlay.audio = audio
+    overlay.apply_volume()
 
     live = Live(env, overlay, audio, args)
     env.frame_callback = live.on_frame

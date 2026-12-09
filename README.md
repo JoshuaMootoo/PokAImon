@@ -89,6 +89,49 @@ unstick moves press B in a menu and A at a text box instead of guessing.
 Checkpoints trained before this still load; they play without the "ui"
 observation. To get a model that uses it, train from scratch.
 
+**What moves do.** In battle the AI reads its Pokémon's four moves and PP
+and the foe's types from memory, and looks each move up in the game's own
+move table and type chart (in the ROM). For every move it sees: does it deal
+damage or is it a status move, its power, whether it is super effective /
+not very effective / has no effect on this foe, same-type bonus, PP left,
+accuracy, what a status move does (lowers a foe stat, raises its own, puts
+the foe to sleep / poisons / paralyses / confuses it) and which move is the
+best damaging one right now. The move under the cursor gets its own copy, so
+it can see what pressing A will do. Dealing damage is rewarded (by how much
+of the foe's HP bar it takes), so damaging, effective moves pay off and
+Tail-Whip-forever doesn't. The dashboard shows the highlighted move, e.g.
+"Water Gun · 40 pow · super".
+
+**The world map.** The AI knows which area it is in (town, route, building,
+cave/forest, gym) and how areas connect. Every map's header in memory says
+which areas join its north/south/west/east edges and where its doors and
+stairs lead; these links are remembered for the whole run (saved as
+`saves/live/world_map.json`). The game's Town Map positions (in the ROM) say
+roughly where every area is, even unvisited ones. From that it plans a route
+to the area the guide is heading for: through areas it already knows, and
+toward the target's direction where it hasn't been yet. Inside an area, a
+path search over the tile map gives the steps to the exit to take next and
+which way to step first; the model sees all of this as a small "world"
+observation. Getting closer to that exit, and crossing into an area that is
+closer to the target, is rewarded, and going the other way costs the same,
+so running in circles earns nothing. The dashboard shows the next area, e.g.
+"Heading for Viridian City (north)". The guide now also covers the parcel
+errand: Viridian Mart for Oak's Parcel, back to Oak's Lab, then north.
+
+**Rewards that caused loops (fixed).** The entropy bonus was 0.15, which kept
+the policy almost random (entropy 1.89 of a possible 1.95 after 30M steps);
+it is now 0.02. Standing on a familiar square no longer pays (exploration
+pays only for stepping somewhere, less each visit), the +0.02 per move in
+battle is gone (it paid more to drag battles out than to win them), and
+whiting out costs 2 once.
+
+**Dashboard extras.** Each team member has an XP bar (progress to the next
+level, using that species' growth rate from the ROM). Settings (S) has a
+Volume setting (0-100%).
+
+Models trained before move knowledge and the world map still load but play
+without them. To get a model that uses them, train from scratch.
+
 If the AI goes 300 moves without finding a new tile, it tries a burst of 40
 random moves (shown on screen) to get unstuck (`--stuck-after 0` turns this off).
 

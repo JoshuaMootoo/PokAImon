@@ -17,10 +17,23 @@ from .memory import (
     read_party_pokemon, read_bcd, count_bits,
     MONEY_0, PARTY_ADDRS, OFF_SPECIES, OFF_STATUS,
 )
-from .guide import GameGuide
+from .guide import GameGuide, event_reader
 from .maps import map_name
 from . import tiles as T
 from . import ui as U
+from . import battle as B
+from . import world as Wd
+
+_ROM_DATA = {}
+
+
+def _rom_tables(rom_path):
+    """Move data and Town Map positions, read from the ROM once per process."""
+    if rom_path not in _ROM_DATA:
+        with open(rom_path, "rb") as f:
+            rom = f.read()
+        _ROM_DATA[rom_path] = (B.MoveData(rom), Wd.TownMap(rom))
+    return _ROM_DATA[rom_path]
 
 ACTIONS = ['up', 'down', 'left', 'right', 'a', 'b', 'start']
 
@@ -63,6 +76,18 @@ class PokemonBlueEnv(gymnasium.Env):
                            it is waiting for A, the menu cursor's position,
                            whether the highlighted move has PP, both HP bars
                            and how long the state has lasted.  See env/ui.py.
+        "battle"         — (74,) float32 what our moves do (battle_obs=True):
+                           for each of the 4 moves (and the one under the
+                           cursor) its power, damaging or status, type
+                           effectiveness against the foe, STAB, PP, accuracy,
+                           what a status move does, and which move is best.
+                           All zeros outside battle.  See env/battle.py.
+        "world"          — (22,) float32 where to go (world_obs=True): which
+                           exit of this map leads toward the guide's target,
+                           which way to step to reach it, how far it is, how
+                           many areas away the target is, the target's
+                           direction on the Town Map and what kind of area
+                           this is.  See env/world.py.
 
     Action space:
         Discrete(7): up / down / left / right / a / b / start
@@ -99,7 +124,7 @@ class PokemonBlueEnv(gymnasium.Env):
         badge_reward: float = 5.0,
         pokedex_reward_scale: float = 0.5,
         run_penalty: float = 0.0,
-        battle_step_reward: float = 0.02,
+        battle_step_reward: float = 0.0,
         xp_reward_scale: float = 0.001,
         money_reward_scale: float = 0.0005,
         live: bool = False,
@@ -110,6 +135,12 @@ class PokemonBlueEnv(gymnasium.Env):
         ui_obs: bool = True,
         menu_stuck_penalty: float = 0.005,
         menu_stuck_steps: int = 12,
+        battle_obs: bool = True,
+        world_obs: bool = True,
+        damage_reward_scale: float = 1.0,
+        nav_step_reward: float = 0.02,
+        nav_map_reward: float = 1.0,
+        whiteout_penalty: float = 2.0,
     ):
         super().__init__()
 
@@ -130,6 +161,10 @@ class PokemonBlueEnv(gymnasium.Env):
         self.money_reward_scale = money_reward_scale
         self.menu_stuck_penalty = menu_stuck_penalty
         self.menu_stuck_steps = menu_stuck_steps
+        self.damage_reward_scale = damage_reward_scale
+        self.nav_step_reward = nav_step_reward
+        self.nav_map_reward = nav_map_reward
+        self.whiteout_penalty = whiteout_penalty
 
         # Load initial save state bytes once — avoids filesystem access during rollouts
         with open(init_state_path, "rb") as f:
@@ -159,12 +194,20 @@ class PokemonBlueEnv(gymnasium.Env):
         #   [15]    guide progress  — normalised milestone index from GameGuide
         #   [16]    guide target    — next target map ID / 255.0
         self.tile_obs = tile_obs
-        self.set_ui_obs(ui_obs)
+        self.ui_obs = ui_obs
+        self.battle_obs = battle_obs
+        self.set_world_obs(world_obs)
         self.action_space = spaces.Discrete(len(ACTIONS))
 
         # Guide agent — persists across episodes; tracks game progression
         # milestones and provides observation hints + milestone bonuses.
         self.guide = GameGuide()
+        # What moves do (ROM move table + type chart) and where areas are.
+        self.move_data, town_map = _rom_tables(rom_path)
+        # World graph + route to the guide's target + path to the next exit.
+        # Persists across episodes and is saved with the live run.
+        self.nav = Wd.Navigator(town_map)
+        self.moves = []                    # last read battle moves (dashboard)
 
         # Episode tracking (initialised properly in reset())
         self.visited_tiles: set = set()
@@ -192,6 +235,9 @@ class PokemonBlueEnv(gymnasium.Env):
         self.prev_xp_total: int = 0
         self.xp_at_battle_start: int = 0   # XP snapshot when battle began
         self.prev_money: int = 0
+        self.prev_tile = None
+        self.prev_enemy_hp: float = 0.0
+        self.prev_nav = None               # (map, x, y, hops, target, field key)
 
     # ------------------------------------------------------------------
     # Gymnasium API
@@ -223,6 +269,8 @@ class PokemonBlueEnv(gymnasium.Env):
         self.guide.reset()  # no-op by design; call kept for interface clarity
         self.current_step = 0
         self.steps_since_new_tile = 0
+        self.prev_tile = None
+        self.prev_nav = None
         self._sync_trackers()
 
         return self._get_obs(), {}
@@ -249,6 +297,7 @@ class PokemonBlueEnv(gymnasium.Env):
         wiped = mem[PARTY_COUNT] > 0 and read_party_hp_fraction(mem) == 0.0
         if wiped and not self._wiped:
             self.whiteouts += 1
+            reward -= self.whiteout_penalty
         self._wiped = wiped
         terminated = False
         truncated = self.max_steps is not None and self.current_step >= self.max_steps
@@ -262,6 +311,8 @@ class PokemonBlueEnv(gymnasium.Env):
             "guide_name": self.guide.milestone_name,
             "whiteouts": self.whiteouts,
             "ui": self.ui.name,
+            "next_area": self.nav.next_map(),
+            "steps_to_exit": self.nav.steps_to_exit,
         }
         return obs, reward, terminated, truncated, info
 
@@ -286,10 +337,16 @@ class PokemonBlueEnv(gymnasium.Env):
         self.ui_obs = on
         self._build_observation_space()
 
+    def set_world_obs(self, on: bool) -> None:
+        self.world_obs = on
+        self._build_observation_space()
+
     def set_obs_keys(self, keys) -> None:
         """Match a checkpoint's observation layout (a set of obs names)."""
         self.tile_obs = "tiles" in keys
         self.ui_obs = "ui" in keys
+        self.battle_obs = "battle" in keys
+        self.world_obs = "world" in keys
         self._build_observation_space()
 
     def _build_observation_space(self) -> None:
@@ -304,11 +361,23 @@ class PokemonBlueEnv(gymnasium.Env):
                                       dtype=np.float32)
         if self.ui_obs:
             obs["ui"] = spaces.Box(low=0.0, high=1.0, shape=(U.OBS_SIZE,), dtype=np.float32)
+        if self.battle_obs:
+            obs["battle"] = spaces.Box(low=0.0, high=1.0, shape=(B.OBS_SIZE,), dtype=np.float32)
+        if self.world_obs:
+            obs["world"] = spaces.Box(low=0.0, high=1.0, shape=(Wd.OBS_SIZE,), dtype=np.float32)
         self.observation_space = spaces.Dict(obs)
 
     def tile_log_json(self) -> dict:
         """The per-map tile log in its saved (readable) form."""
         return self.tile_map.to_json(map_name)
+
+    def world_map_json(self) -> dict:
+        """How the areas seen so far connect (readable form)."""
+        return self.nav.graph.to_json(map_name)
+
+    def route_text(self) -> str:
+        """Next area on the way to the guide's target, e.g. 'Route 1 (north)'."""
+        return self.nav.describe(map_name)
 
     # ------------------------------------------------------------------
     # Save / resume (live play)
@@ -335,12 +404,15 @@ class PokemonBlueEnv(gymnasium.Env):
             "tile_visit_count": [[int(m), int(x), int(y), int(c)]
                                  for (m, x, y), c in self.tile_visit_count.items()],
             "guide": self.guide.state_dict(),
+            "map_entries": [[int(m), int(c)] for m, c in self.nav.map_entries.items()],
         }
 
         tiles_path = os.path.join(directory, "tile_map.json")
+        world_path = os.path.join(directory, "world_map.json")
         for path, data, mode in ((state_path, buf.getvalue(), "wb"),
                                  (meta_path, json.dumps(meta), "w"),
-                                 (tiles_path, json.dumps(self.tile_log_json(), indent=1), "w")):
+                                 (tiles_path, json.dumps(self.tile_log_json(), indent=1), "w"),
+                                 (world_path, json.dumps(self.world_map_json(), indent=1), "w")):
             tmp = path + ".tmp"
             with open(tmp, mode) as f:
                 f.write(data)
@@ -373,6 +445,12 @@ class PokemonBlueEnv(gymnasium.Env):
         if os.path.exists(tiles_path):
             with open(tiles_path) as f:
                 self.tile_map = T.TileMap.from_json(json.load(f))
+        world_path = os.path.join(directory, "world_map.json")
+        if os.path.exists(world_path):
+            with open(world_path) as f:
+                self.nav.graph = Wd.WorldGraph.from_json(json.load(f))
+        self.nav.map_entries = {m: c for m, c in meta.get("map_entries", [])}
+        self.nav.map_id = -1
         self.pyboy.tick(1, True)
         self._sync_trackers()
         self.prev_battle_flag = self.pyboy.memory[BATTLE_FLAG]
@@ -409,6 +487,10 @@ class PokemonBlueEnv(gymnasium.Env):
     def _get_obs(self) -> dict:
         self._update_tiles()
         self._update_ui()
+        mem = self.pyboy.memory
+        self.nav.update(mem, self.tile_map, self.guide.target_map_id, self.tile_map.version)
+        battle_vec, self.moves = B.obs_vector(mem, self.move_data,
+                                              self.ui.state == U.BATTLE_MOVES)
         obs = {
             "screen": self._get_screen_obs(),
             "memory_features": self._get_memory_features(),
@@ -417,6 +499,10 @@ class PokemonBlueEnv(gymnasium.Env):
             obs["tiles"] = T.local_obs(self.view, self._novelty())
         if self.ui_obs:
             obs["ui"] = U.obs_vector(self.ui, self.ui_steps)
+        if self.battle_obs:
+            obs["battle"] = battle_vec
+        if self.world_obs:
+            obs["world"] = self.nav.obs_vector(mem)
         return obs
 
     def _update_ui(self) -> None:
@@ -517,35 +603,46 @@ class PokemonBlueEnv(gymnasium.Env):
         reward = -0.001
 
         # --- Count-based exploration reward ---
-        # Reward = scale / sqrt(visit_count) so the first visit is worth the
-        # full scale, the second is ~71%, tenth is ~32%, etc.  The reward never
-        # hits zero, so the agent always has a gradient pushing it toward
-        # less-visited tiles rather than a hard cliff that causes loops.
+        # Paid only for stepping onto a square (standing still or bumping
+        # into a wall earns nothing), scale / sqrt(times stood there).  The
+        # count is global, so squares walked over thousands of times are
+        # worth almost nothing and the pull is always toward new ground.
+        # (The old version paid a floor of 0.01 every step, even standing
+        # still, which made loitering anywhere familiar worth more than the
+        # step cost.)
         tile = (mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y])
-        raw_count = self.tile_visit_count.get(tile, 0) + 1
-        self.tile_visit_count[tile] = raw_count
-        # Cap at 25 so reward floor = scale/sqrt(25) = 0.004, always above the
-        # -0.001/step cost.  Without this cap, globally-accumulated counts decay
-        # exploration reward to near-zero in familiar areas, making movement
-        # indistinguishable from standing still and collapsing the policy.
-        reward += self.exploration_reward_scale / np.sqrt(min(raw_count, 25))
+        moved = self.prev_tile is not None and tile != self.prev_tile
+        self.prev_tile = tile
+        if moved:
+            raw_count = self.tile_visit_count.get(tile, 0) + 1
+            self.tile_visit_count[tile] = raw_count
+            reward += self.exploration_reward_scale / np.sqrt(raw_count)
+        elif tile not in self.tile_visit_count:
+            self.tile_visit_count[tile] = 1
 
-        # Track truly new tiles (used for stuck detection only)
+        # Track truly new tiles (used for stuck detection only).  Battles,
+        # text boxes and menus don't count as time spent stuck.
+        walking = not is_in_battle(mem) and self.ui.state == U.FREE
         if tile not in self.visited_tiles:
             self.visited_tiles.add(tile)
             self.steps_since_new_tile = 0
-        else:
+        elif walking:
             self.steps_since_new_tile += 1
 
-        # Stuck penalty — kicks in after stagnation and scales up the longer
-        # the agent stays stuck, creating mounting pressure to explore.
-        # The 200-step penalty is 5× stronger than before so it clearly
-        # dominates the tile-floor reward (+0.01/step), forcing the agent
-        # out of Pallet Town once all local tiles are exhausted.
-        if self.steps_since_new_tile > 200:
-            reward -= 0.05
-        elif self.steps_since_new_tile > 100:
+        # Stuck penalty — grows the longer the agent walks around without
+        # reaching a square it hasn't been on this episode.
+        if self.steps_since_new_tile > 300:
+            reward -= 0.01
+        elif self.steps_since_new_tile > 150:
             reward -= 0.003
+
+        # --- Route progress (env/world.py) ---
+        # Getting closer to the exit that leads toward the guide's target
+        # pays nav_step_reward per step, moving away costs the same, so going
+        # back and forth earns nothing.  Crossing into a map that is closer
+        # to the target (fewer areas away) pays nav_map_reward per area;
+        # going the wrong way costs it.
+        reward += self._route_reward(mem)
 
         # --- New map bonus ---
         # Strong one-off reward the first time the agent enters any map ID
@@ -565,7 +662,7 @@ class PokemonBlueEnv(gymnasium.Env):
         # walkthrough milestone and fires a large one-time bonus reward when
         # a milestone is first reached.  This creates a clear reward signal
         # aligned with actual game progression (gyms, story gates, etc.).
-        guide_bonus = self.guide.update(mem[BADGES], self.visited_maps)
+        guide_bonus = self.guide.update(mem[BADGES], self.visited_maps, event_reader(mem))
         if guide_bonus > 0:
             reward += guide_bonus
 
@@ -578,12 +675,24 @@ class PokemonBlueEnv(gymnasium.Env):
                 and self.ui_steps >= self.menu_stuck_steps):
             reward -= self.menu_stuck_penalty
 
-        # --- Battle participation reward ---
-        # Small reward for each step the agent stays in a battle rather than
-        # immediately fleeing.  This tips the risk/reward balance toward
-        # engaging with encounters instead of avoiding them.
+        # --- Battle participation reward (off by default) ---
+        # It used to pay 0.02 per step in battle, which made dragging a
+        # battle out (Tail Whip forever) worth more than winning it.
         if is_in_battle(mem):
             reward += self.battle_step_reward
+
+        # --- Damage dealt ---
+        # Knocking the foe's HP down pays damage_reward_scale per full HP
+        # bar, so damaging, super-effective moves pay off and status moves
+        # only pay off when they help win.  (A new foe coming out with full
+        # HP is not a loss.)
+        if is_in_battle(mem):
+            enemy_hp = self.ui.enemy_hp
+            if self.prev_battle_flag != 0 and enemy_hp < self.prev_enemy_hp:
+                reward += (self.prev_enemy_hp - enemy_hp) * self.damage_reward_scale
+            self.prev_enemy_hp = enemy_hp
+        else:
+            self.prev_enemy_hp = 0.0
 
         # --- Badges ---
         badge_delta = badges - self.prev_badges
@@ -624,9 +733,7 @@ class PokemonBlueEnv(gymnasium.Env):
             reward += pokedex_delta * self.pokedex_reward_scale
             self.prev_pokedex_count = owned
 
-        # --- Penalty: entire party fainted ---
-        if read_party_hp_fraction(mem) == 0.0:
-            reward -= 0.5
+        # (Whiting out costs whiteout_penalty once, in step().)
 
         # --- Battle win bonus + run penalty ---
         # xp_at_battle_start is set when battle begins (flag 0→nonzero) and
@@ -653,3 +760,22 @@ class PokemonBlueEnv(gymnasium.Env):
         self.prev_battle_flag = cur_battle_flag
 
         return reward
+
+    def _route_reward(self, mem) -> float:
+        nav = self.nav
+        if is_in_battle(mem):
+            return 0.0
+        m, x, y = mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y]
+        cur = (m, x, y, nav.hops, nav.target, nav._dist_key)
+        prev, self.prev_nav = self.prev_nav, cur
+        if prev is None or prev[4] != nav.target:
+            return 0.0              # first step, or the guide just moved on
+        if prev[0] != m:
+            gain = float(np.clip(prev[3] - nav.hops, -1.0, 1.0))
+            return gain * self.nav_map_reward
+        if (prev[1], prev[2]) == (x, y) or prev[5] != nav._dist_key:
+            return 0.0
+        before, after = nav.distance_at(prev[1], prev[2]), nav.distance_at(x, y)
+        if before < 0 or after < 0:
+            return 0.0
+        return float(np.clip(before - after, -1, 1)) * self.nav_step_reward
