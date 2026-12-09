@@ -34,6 +34,7 @@ from env.memory import (
     POKEDEX_OWNED_START, count_bits, read_bcd, read_party_pokemon,
 )
 from env import tiles
+from env import ui as ui_mod
 from env.species import TYPE_NAMES, species_dex, species_name
 from viewer.settings import ASPECT_RATIOS, save_settings
 from viewer.sprites import SPRITE_SETS, download_set, is_installed, set_dir
@@ -113,6 +114,15 @@ MILESTONE_TITLES = {
 
 ACTION_LABELS = {"up": "Up", "down": "Down", "left": "Left", "right": "Right",
                  "a": "A", "b": "B", "start": "Start"}
+
+
+# UI-state chip under the game: colour per kind of screen
+UI_COLORS = {
+    ui_mod.FREE: (40, 90, 120), ui_mod.TEXT: (70, 80, 112),
+    ui_mod.BATTLE_MENU: (150, 50, 60), ui_mod.BATTLE_MOVES: (150, 50, 60),
+    ui_mod.BATTLE_TEXT: (110, 45, 55), ui_mod.NAMING: (120, 90, 20),
+}
+UI_MENU_COLOR = (120, 90, 20)
 
 
 def milestone_title(key: str) -> str:
@@ -691,6 +701,19 @@ class Overlay:
         y = outer.bottom + S(10)
         self._circle(s, ACCENT, (gr.left + S(6), y + t.get_height() // 2), S(5))
         s.blit(t, (gr.left + S(18), y))
+        used = S(18) + t.get_width()
+
+        # What the UI shows: "Battle menu: FIGHT", "Text: press A", ...
+        ui = self.env.ui
+        label = ui.label()
+        if len(label) > 28:
+            label = label[:27] + "…"
+        color = UI_COLORS.get(ui.state, UI_MENU_COLOR)
+        if ui.waiting:
+            color = (150, 120, 30)
+        chip_y = y + (t.get_height() - self.font(12, True).get_height() - S(6)) // 2
+        chip = self._chip(s, label, gr.left + used + S(12), chip_y, TEXT, color)
+        used = chip.right - gr.left
         elapsed = int(time.time() - self.start_time)
         saved = "not yet" if self.last_save is None else f"{int(time.time() - self.last_save)}s ago"
         perf = f"{self.perf_text}  ·  " if self.perf_text else ""
@@ -699,7 +722,7 @@ class Overlay:
                      f"{perf}S settings  M mute  F fullscreen  Q quit",
                      "S settings  M mute  F fullscreen  Q quit"):
             info = self.font(11).render(text, True, MUTED)
-            if gr.left + S(34) + t.get_width() + info.get_width() <= gr.right:
+            if gr.left + used + S(16) + info.get_width() <= gr.right:
                 s.blit(info, (gr.right - info.get_width(), y + (t.get_height() - info.get_height()) // 2))
                 break
 

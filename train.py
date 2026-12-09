@@ -93,7 +93,8 @@ class LiveViewCallback(BaseCallback):
 # Env factory
 # ---------------------------------------------------------------------------
 
-def make_env(rank: int, seed: int = 0, continue_on_reset: bool = True, tile_obs: bool = True):
+def make_env(rank: int, seed: int = 0, continue_on_reset: bool = True,
+             tile_obs: bool = True, ui_obs: bool = True):
     def _init():
         set_random_seed(seed + rank)
         return PokemonBlueEnv(
@@ -106,16 +107,23 @@ def make_env(rank: int, seed: int = 0, continue_on_reset: bool = True, tile_obs:
             # to Pallet Town every 4096 steps.
             continue_on_reset=continue_on_reset,
             tile_obs=tile_obs,
+            ui_obs=ui_obs,
         )
     return _init
 
 
-def checkpoint_has_tiles(path: str) -> bool:
-    """Was this checkpoint trained with the "tiles" observation?"""
+def checkpoint_obs_keys(path: str) -> set:
+    """The observation names a checkpoint was trained with, e.g.
+    {"screen", "memory_features", "tiles", "ui"}."""
     from stable_baselines3.common.save_util import load_from_zip_file
     data, _, _ = load_from_zip_file(path, load_data=True, device="cpu")
     space = data.get("observation_space")
-    return space is not None and "tiles" in getattr(space, "spaces", {})
+    return set(getattr(space, "spaces", {}) or {})
+
+
+def checkpoint_has_tiles(path: str) -> bool:
+    """Was this checkpoint trained with the "tiles" observation?"""
+    return "tiles" in checkpoint_obs_keys(path)
 
 
 class TileLogCallback(BaseCallback):
@@ -177,19 +185,26 @@ def main():
 
     # Checkpoints from before the tile map was added to the observation can
     # still be resumed: the envs are then built without it.
-    tile_obs = True
-    if args.resume and not checkpoint_has_tiles(args.resume):
-        tile_obs = False
-        print("This checkpoint was trained without the tile map in its observation, so it "
-              "keeps that layout (tiles are still logged).  Train from scratch (no --resume) "
-              "for a model that sees tile types.")
+    # Same for the UI state ("ui"): a checkpoint keeps the layout it was
+    # trained with.
+    tile_obs = ui_obs = True
+    if args.resume:
+        keys = checkpoint_obs_keys(args.resume)
+        tile_obs, ui_obs = "tiles" in keys, "ui" in keys
+        missing = [name for name, on in (("the tile map", tile_obs),
+                                         ("the menu/UI state", ui_obs)) if not on]
+        if missing:
+            print(f"This checkpoint was trained without {' and '.join(missing)} in its "
+                  "observation, so it keeps that layout (it is still read and logged).  "
+                  "Train from scratch (no --resume) for a model that sees it.")
     print(f"Starting training with {n_envs} parallel environments.")
     print(f"Total timesteps: {TOTAL_TIMESTEPS:,}")
     if not args.no_render:
         print(f"Live view window: '{WINDOW_TITLE}' (pass --no-render to disable)\n")
 
     vec_env = SubprocVecEnv([
-        make_env(i, continue_on_reset=not args.reset_each_episode, tile_obs=tile_obs)
+        make_env(i, continue_on_reset=not args.reset_each_episode,
+                 tile_obs=tile_obs, ui_obs=ui_obs)
         for i in range(n_envs)
     ])
     vec_env = VecMonitor(vec_env)

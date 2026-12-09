@@ -39,7 +39,8 @@ from stable_baselines3.common.vec_env import DummyVecEnv
 
 from env import PokemonBlueEnv
 from env.pokemon_env import ACTIONS
-from train import PPO_KWARGS, checkpoint_has_tiles
+from env.ui import SELF_OPENED as SELF_OPENED_MENUS
+from train import PPO_KWARGS, checkpoint_obs_keys
 from viewer.audio import AudioOut
 from viewer.overlay import Overlay
 from viewer.settings import load_settings
@@ -89,13 +90,15 @@ def find_latest_checkpoint():
 
 def match_layout(env, path):
     """Make the env's observation layout match a checkpoint's.  Models trained
-    before the tile map existed don't get the "tiles" observation."""
-    has = checkpoint_has_tiles(path)
-    if has != env.tile_obs:
-        env.set_tile_obs(has)
-    if not has:
+    before the tile map or the UI state existed don't get those observations."""
+    keys = checkpoint_obs_keys(path)
+    env.set_obs_keys(keys)
+    if "tiles" not in keys:
         print(f"{path} was trained without the tile map in its observation; "
               "it plays without it (tiles are still logged and shown).")
+    if "ui" not in keys:
+        print(f"{path} was trained without the menu/UI state in its observation; "
+              "it plays without it (the UI state is still shown).")
 
 
 def check_compatible(model, path, env):
@@ -188,6 +191,11 @@ class Live:
             self.random_left -= 1
             if self.random_left == 0:
                 self.env.steps_since_new_tile = 0
+            ui = self.env.ui
+            if not ui.in_battle and ui.state in SELF_OPENED_MENUS:
+                return ACTIONS.index("b")       # close the menu it is stuck in
+            if ui.waiting:
+                return ACTIONS.index("a")       # clear the text box
             return random.choice(UNSTICK_ACTIONS)
         return None
 
@@ -267,7 +275,8 @@ class LiveLearning(BaseCallback):
         path, steps = find_latest_checkpoint()
         if path and path != self.adopted and steps > self.model.num_timesteps:
             try:
-                same_layout = checkpoint_has_tiles(path) == live.env.tile_obs
+                same_layout = (checkpoint_obs_keys(path)
+                               == set(live.env.observation_space.spaces))
             except Exception:
                 same_layout = False
             if not same_layout:
@@ -423,6 +432,8 @@ def learn(live):
         print(f"Learning live, starting from {source}")
         if not env.tile_obs:
             overlay.toast("This model can't see tile types (trained before they existed)", YELLOW)
+        if not env.ui_obs:
+            overlay.toast("This model can't see menus (trained before they existed)", YELLOW)
         model = PPO.load(source, env=vec_env, device="auto", **LIVE_OVERRIDES)
         check_compatible(model, source, env)
         if source == live_path:

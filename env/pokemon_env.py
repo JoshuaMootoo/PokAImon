@@ -20,6 +20,7 @@ from .memory import (
 from .guide import GameGuide
 from .maps import map_name
 from . import tiles as T
+from . import ui as U
 
 ACTIONS = ['up', 'down', 'left', 'right', 'a', 'b', 'start']
 
@@ -55,6 +56,13 @@ class PokemonBlueEnv(gymnasium.Env):
                            ledge, warp, sign, cut tree, NPC) plus a plane that is
                            1 for squares never stood on and fades with visits.
                            All zeros in battle.  See env/tiles.py.
+        "ui"             — (20,) float32 what the game's UI is showing
+                           (ui_obs=True): walking / text box / start menu /
+                           yes-no / list / party / battle menu / move list /
+                           battle text / naming screen / other menu, whether
+                           it is waiting for A, the menu cursor's position,
+                           whether the highlighted move has PP, both HP bars
+                           and how long the state has lasted.  See env/ui.py.
 
     Action space:
         Discrete(7): up / down / left / right / a / b / start
@@ -99,6 +107,9 @@ class PokemonBlueEnv(gymnasium.Env):
         continue_on_reset: bool = False,
         stuck_reset_tiles: int = 10,
         tile_obs: bool = True,
+        ui_obs: bool = True,
+        menu_stuck_penalty: float = 0.005,
+        menu_stuck_steps: int = 12,
     ):
         super().__init__()
 
@@ -117,6 +128,8 @@ class PokemonBlueEnv(gymnasium.Env):
         self.battle_step_reward = battle_step_reward
         self.xp_reward_scale = xp_reward_scale
         self.money_reward_scale = money_reward_scale
+        self.menu_stuck_penalty = menu_stuck_penalty
+        self.menu_stuck_steps = menu_stuck_steps
 
         # Load initial save state bytes once — avoids filesystem access during rollouts
         with open(init_state_path, "rb") as f:
@@ -143,7 +156,8 @@ class PokemonBlueEnv(gymnasium.Env):
         #   [0-14]  game-state scalars (unchanged)
         #   [15]    guide progress  — normalised milestone index from GameGuide
         #   [16]    guide target    — next target map ID / 255.0
-        self.set_tile_obs(tile_obs)
+        self.tile_obs = tile_obs
+        self.set_ui_obs(ui_obs)
         self.action_space = spaces.Discrete(len(ACTIONS))
 
         # Guide agent — persists across episodes; tracks game progression
@@ -157,6 +171,10 @@ class PokemonBlueEnv(gymnasium.Env):
         # map.  Persists across episodes and is saved with the live run.
         self.tile_map = T.TileMap()
         self.view = None                   # last read_view(): squares on screen
+        # What the game's UI shows (menu, text box, battle menu, ...) and for
+        # how many steps it has shown it.
+        self.ui = U.UIState()
+        self.ui_steps: int = 0
         # visited_maps is intentionally NOT reset between episodes — each map_id
         # can only ever award the +2.0 new-map bonus ONCE across the entire
         # training run.  This prevents the agent from farming the same
@@ -241,6 +259,7 @@ class PokemonBlueEnv(gymnasium.Env):
             "guide_milestone": self.guide.milestone_index,
             "guide_name": self.guide.milestone_name,
             "whiteouts": self.whiteouts,
+            "ui": self.ui.name,
         }
         return obs, reward, terminated, truncated, info
 
@@ -258,15 +277,31 @@ class PokemonBlueEnv(gymnasium.Env):
         """Include the "tiles" map in observations or not.  Models trained
         before it existed need it off; call before wrapping the env."""
         self.tile_obs = on
+        self._build_observation_space()
+
+    def set_ui_obs(self, on: bool) -> None:
+        """Include the "ui" vector in observations or not (same idea)."""
+        self.ui_obs = on
+        self._build_observation_space()
+
+    def set_obs_keys(self, keys) -> None:
+        """Match a checkpoint's observation layout (a set of obs names)."""
+        self.tile_obs = "tiles" in keys
+        self.ui_obs = "ui" in keys
+        self._build_observation_space()
+
+    def _build_observation_space(self) -> None:
         H, W = self.screen_size
         obs = {
             "screen": spaces.Box(low=0, high=255, shape=(H, W, 1), dtype=np.uint8),
             "memory_features": spaces.Box(low=0.0, high=1.0, shape=(17,), dtype=np.float32),
         }
-        if on:
+        if self.tile_obs:
             obs["tiles"] = spaces.Box(low=0.0, high=1.0,
                                       shape=(T.OBS_CHANNELS, T.OBS_SIZE, T.OBS_SIZE),
                                       dtype=np.float32)
+        if self.ui_obs:
+            obs["ui"] = spaces.Box(low=0.0, high=1.0, shape=(U.OBS_SIZE,), dtype=np.float32)
         self.observation_space = spaces.Dict(obs)
 
     def tile_log_json(self) -> dict:
@@ -368,13 +403,23 @@ class PokemonBlueEnv(gymnasium.Env):
 
     def _get_obs(self) -> dict:
         self._update_tiles()
+        self._update_ui()
         obs = {
             "screen": self._get_screen_obs(),
             "memory_features": self._get_memory_features(),
         }
         if self.tile_obs:
             obs["tiles"] = T.local_obs(self.view, self._novelty())
+        if self.ui_obs:
+            obs["ui"] = U.obs_vector(self.ui, self.ui_steps)
         return obs
+
+    def _update_ui(self) -> None:
+        """Read what the UI shows and count how long it has shown it."""
+        ui = U.read_ui(self.pyboy.memory)
+        same = ui.state == self.ui.state
+        self.ui_steps = self.ui_steps + 1 if same else 0
+        self.ui = ui
 
     def _update_tiles(self) -> None:
         """Read what is on screen and add it to the per-map tile log.
@@ -518,6 +563,15 @@ class PokemonBlueEnv(gymnasium.Env):
         guide_bonus = self.guide.update(mem[BADGES], self.visited_maps)
         if guide_bonus > 0:
             reward += guide_bonus
+
+        # --- Stuck in a menu ---
+        # Outside battle, sitting in a menu the bot opened itself (start
+        # menu, bag, party, naming screen, ...) for more than a few moves
+        # costs a little each step, so it learns to close menus with B
+        # instead of idling in them.  Battle menus and dialogue are exempt.
+        if (not is_in_battle(mem) and self.ui.state in U.SELF_OPENED
+                and self.ui_steps >= self.menu_stuck_steps):
+            reward -= self.menu_stuck_penalty
 
         # --- Battle participation reward ---
         # Small reward for each step the agent stays in a battle rather than
