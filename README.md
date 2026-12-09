@@ -72,6 +72,23 @@ Checkpoints trained before the tile map existed still load (with
 `--resume` or in `stream.py`); they just play without the tile observation.
 To get a model that uses it, train from scratch.
 
+**The game's menus.** The AI also reads what the game's UI is showing, from
+memory and the screen's tile buffer: walking, a text box (and whether it is
+waiting for A), the start menu, a yes/no prompt, the bag or another list, the
+party menu, the battle menu (FIGHT / PKMN / ITEM / RUN), the move list, battle
+text or the naming screen. The model gets this as a small "ui" observation:
+which screen it is, where the menu cursor is and how many options there are,
+whether the highlighted move has PP, both Pokémon's HP and how long the screen
+has been up. So it no longer has to guess from pixels whether the D-pad walks
+or moves a cursor. Outside battle, staying in a menu it opened itself (start
+menu, bag, party, naming screen) for more than 12 moves costs a little each
+move, so it learns to back out with B. The dashboard shows the current screen
+next to the area name, e.g. "Battle menu: FIGHT" or "Text: press A", and the
+unstick moves press B in a menu and A at a text box instead of guessing.
+
+Checkpoints trained before this still load; they play without the "ui"
+observation. To get a model that uses it, train from scratch.
+
 If the AI goes 300 moves without finding a new tile, it tries a burst of 40
 random moves (shown on screen) to get unstuck (`--stuck-after 0` turns this off).
 
