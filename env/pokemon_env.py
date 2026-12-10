@@ -145,6 +145,7 @@ class PokemonBlueEnv(gymnasium.Env):
         reveal_reward: float = 0.004,
         reveal_reward_cap: float = 0.04,
         wall_bump_penalty: float = 0.003,
+        dead_end_penalty: float = 0.5,
     ):
         super().__init__()
 
@@ -181,6 +182,10 @@ class PokemonBlueEnv(gymnasium.Env):
         # Walking into a square already known to be a wall is swapped for a
         # useful move and costs a little (see _avoid_known_wall).
         self.wall_bump_penalty = wall_bump_penalty
+        # Going into an explored area that leads nowhere new costs this once
+        # (on top of the route reward, which refunds on the way out).
+        self.dead_end_penalty = dead_end_penalty
+        self._prev_dead_ends = set()
         self._bumped = False
         self.wall_swaps = 0
         self.autopilot_active = False
@@ -318,10 +323,12 @@ class PokemonBlueEnv(gymnasium.Env):
         auto = self._autopilot_move()
         self.autopilot_active = auto is not None
         self._bumped = False
+        self._no_pp_pick = False
         if auto is not None:
             action = auto
         else:
             action = self._avoid_known_wall(int(action))
+            action = self._avoid_empty_move(int(action))
         self.last_action = int(action)
         self._press_action(action)
         if self.autopilot_active:
@@ -692,6 +699,8 @@ class PokemonBlueEnv(gymnasium.Env):
         # --- Picked a direction into a known wall (swapped in step()) ---
         if self._bumped:
             reward -= self.wall_bump_penalty
+        if self._no_pp_pick:
+            reward -= 3 * self.wall_bump_penalty
 
         # --- Seeing new ground ---
         if self._revealed:
@@ -837,7 +846,8 @@ class PokemonBlueEnv(gymnasium.Env):
 
     def _avoid_known_wall(self, action: int) -> int:
         """If the policy walks into a square the tile log already knows is a
-        wall (or water / a cut tree it can't get past yet), press a direction
+        wall (or water / a cut tree it can't get past yet, or the door of an
+        explored dead end), press a direction
         that can move instead: the route's next step if that is one, else a
         random open direction.  The policy's own choice is still what PPO
         learns from, and _compute_reward charges wall_bump_penalty for it,
@@ -855,11 +865,22 @@ class PokemonBlueEnv(gymnasium.Env):
         walls = Wd.blocked_classes(self.nav.abilities) - {T.SIGN}
         x, y = mem[PLAYER_X], mem[PLAYER_Y]
         h, w = grid.shape
+        # Doors into explored dead ends count as walls too.
+        dead_doors = self.nav.dead_end_doors(mem[MAP_ID])
+
+        # So does stepping into a dead-end section of this area (once it has
+        # been explored and holds no exit or unseen square), unless the
+        # player is already inside it.
+        nav = self.nav
+        in_pocket = nav.in_dead_pocket(x, y)
 
         def is_wall(d):
             dx, dy = Wd.STEP[d]
             nx, ny = x + dx, y + dy
-            return 0 <= nx < w and 0 <= ny < h and grid[ny, nx] in walls
+            if not (0 <= nx < w and 0 <= ny < h):
+                return False
+            return (grid[ny, nx] in walls or (nx, ny) in dead_doors
+                    or (not in_pocket and nav.in_dead_pocket(nx, ny)))
 
         if not is_wall(name):
             return action
@@ -872,6 +893,25 @@ class PokemonBlueEnv(gymnasium.Env):
         if not open_dirs:
             return action
         return ACTIONS.index(open_dirs[self.np_random.integers(len(open_dirs))])
+
+    def _avoid_empty_move(self, action: int) -> int:
+        """In the FIGHT move list, pressing A on a move with no PP left just
+        shows "No PP left!".  Move the cursor toward the nearest move that
+        still has PP instead (and charge wall_bump_penalty * 3 for picking
+        it, so the policy learns).  If no move has PP the game uses Struggle
+        by itself, so nothing is changed then."""
+        if ACTIONS[action] != "a" or self.ui.state != U.BATTLE_MOVES:
+            return action
+        moves = self.moves
+        c = self.ui.cursor
+        if not (0 <= c < len(moves)) or not moves[c] or moves[c]["pp"] > 0:
+            return action
+        with_pp = [i for i, mv in enumerate(moves) if mv and mv["pp"] > 0]
+        if not with_pp:
+            return action
+        self._no_pp_pick = True
+        target = min(with_pp, key=lambda i: abs(i - c))
+        return ACTIONS.index("down" if target > c else "up")
 
     def autopilot_ready(self) -> bool:
         """Would the next step be walked by the autopilot?"""
@@ -941,11 +981,18 @@ class PokemonBlueEnv(gymnasium.Env):
         m, x, y = mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y]
         cur = (m, x, y, nav.hops, nav.target, nav._dist_key)
         prev, self.prev_nav = self.prev_nav, cur
+        if prev is None or prev[0] == m:
+            # The dead ends as known before this step (re-planning on entry
+            # keeps the current map off the list).
+            self._prev_dead_ends = nav.dead_ends
         if prev is None or prev[4] != nav.target:
             return 0.0              # first step, or the guide just moved on
         if prev[0] != m:
-            gain = float(np.clip(prev[3] - nav.hops, -1.0, 1.0))
-            return gain * self.nav_map_reward
+            gain = float(np.clip(prev[3] - nav.hops, -1.0, 1.0)) * self.nav_map_reward
+            if m in self._prev_dead_ends and m != nav.target:
+                gain -= self.dead_end_penalty
+            self._prev_dead_ends = nav.dead_ends
+            return gain
         if (prev[1], prev[2]) == (x, y) or prev[5] != nav._dist_key:
             return 0.0
         before, after = nav.distance_at(prev[1], prev[2]), nav.distance_at(x, y)

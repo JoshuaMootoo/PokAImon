@@ -140,6 +140,18 @@ yet), the env presses a direction that can move instead (the route's next
 step if possible) and charges 0.003, so the policy learns not to pick it.
 Signs and NPCs are left alone.
 
+**Dead ends.** Inside an area, any section that hangs off the rest by a
+single square and holds nothing new (no exit to another area worth going to,
+no unseen square) is marked a dead end, recomputed as the area is explored
+(articulation points of the walkable squares, seen from the player).
+Stepping into one, or through the door of an explored building that leads
+nowhere new (houses; Pokémon Centers never count), is swapped like a wall
+move, and walking into such a building costs 0.5 once.
+
+**Empty moves.** In the FIGHT list, pressing A on a move with 0 PP moves the
+cursor toward the nearest move that still has PP instead (and costs a
+little). With no PP anywhere the game uses Struggle by itself.
+
 **Rewards that caused loops (fixed).** The entropy bonus was 0.15, which kept
 the policy almost random (entropy 1.89 of a possible 1.95 after 30M steps);
 it is now 0.02. Standing on a familiar square no longer pays (exploration

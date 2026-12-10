@@ -129,11 +129,13 @@ class WorldGraph:
     def __init__(self):
         self.links: dict[int, dict[int, list]] = {}
         self.visited: set[int] = set()
+        self.tilesets: dict[int, int] = {}
         self._reach_cache = {}
 
     def observe(self, mem) -> bool:
         """Read the current map's header.  Returns True if anything new."""
         m = mem[W_CUR_MAP]
+        self.tilesets[m] = mem[W_CUR_MAP_TILESET]
         links = {}
         conns = mem[W_CUR_MAP_CONNECTIONS]
         for d in DIRS:
@@ -281,6 +283,7 @@ class WorldGraph:
             out[str(m)] = {
                 "name": map_name(m) if map_name else str(m),
                 "visited": m in self.visited,
+                "tileset": self.tilesets.get(m),
                 "links": [{"to": int(nb), "name": map_name(nb) if map_name else str(nb),
                            "exits": [list(e) for e in exits]}
                           for nb, exits in sorted(self.links[m].items())],
@@ -296,7 +299,33 @@ class WorldGraph:
                             for l in m.get("links", [])}
             if m.get("visited"):
                 g.visited.add(mid)
+            if m.get("tileset") is not None:
+                g.tilesets[mid] = int(m["tileset"])
         return g
+
+    def dead_ends(self, tile_map, keep=(), explored: float = 0.6) -> set:
+        """Areas that lead nowhere new: visited, mostly seen, and every link
+        but one goes to another dead end (a house, a single-room building,
+        the upstairs of a house...).  Maps in `keep` (the target and the
+        maps on the way to it) and Pokemon Centers (healing) never count.
+        Outdoor maps (towns and routes) never count either."""
+        dead = set()
+        changed = True
+        while changed:
+            changed = False
+            for m in self.visited:
+                if m in dead or m in keep or m < FIRST_INDOOR_MAP:
+                    continue
+                if self.tilesets.get(m) == T.POKECENTER:
+                    continue
+                grid = tile_map.grid(m) if tile_map is not None else None
+                if grid is None or (grid != T.UNKNOWN).mean() < explored:
+                    continue
+                live = [nb for nb in self.links.get(m, {}) if nb not in dead]
+                if len(live) <= 1:
+                    dead.add(m)
+                    changed = True
+        return dead
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +492,80 @@ def first_step(dist: np.ndarray, x: int, y: int):
     return best
 
 
+def dead_pockets(grid, start, targets, walls) -> np.ndarray:
+    """Bool grid: squares in a dead-end section of the map, seen from the
+    player at `start`.
+
+    A section is dead if it hangs off the rest of the map by a single square
+    (a cut vertex of the walkable-square graph) and holds nothing worth
+    going for: no exit to another area that isn't itself a dead end and no
+    unexplored square.  Found with one depth-first search from the player
+    (Tarjan's articulation points): the subtree below an articulation point
+    that contains no target is a dead end.  Ledge direction is ignored."""
+    h, w = grid.shape
+    dead = np.zeros((h, w), dtype=bool)
+    sx, sy = start
+    if not (0 <= sx < w and 0 <= sy < h):
+        return dead
+    node = (grid != T.UNKNOWN) & ~np.isin(grid, list(walls)) | (grid == T.UNKNOWN)
+    tgt = targets | (grid == T.UNKNOWN)
+    if not node[sy, sx]:
+        return dead
+    N = h * w
+    disc = np.full(N, -1, dtype=np.int64)
+    low = np.zeros(N, dtype=np.int64)
+    tcount = np.zeros(N, dtype=np.int64)
+    end = np.zeros(N, dtype=np.int64)
+    order = []
+    nodeflat = node.ravel()
+    tflat = tgt.ravel()
+
+    def nbrs(i):
+        y, x = divmod(i, w)
+        if y > 0:
+            yield i - w
+        if y < h - 1:
+            yield i + w
+        if x > 0:
+            yield i - 1
+        if x < w - 1:
+            yield i + 1
+
+    root = sy * w + sx
+    disc[root] = low[root] = 0
+    order.append(root)
+    tcount[root] = int(tflat[root])
+    stack = [(root, -1, nbrs(root))]
+    cut_children = []          # (child) whose subtree hangs off its parent alone
+    while stack:
+        v, par, it = stack[-1]
+        advanced = False
+        for u in it:
+            if not nodeflat[u] or u == par:
+                continue
+            if disc[u] < 0:
+                disc[u] = low[u] = len(order)
+                order.append(u)
+                tcount[u] = int(tflat[u])
+                stack.append((u, v, nbrs(u)))
+                advanced = True
+                break
+            low[v] = min(low[v], disc[u])
+        if advanced:
+            continue
+        stack.pop()
+        end[v] = len(order)
+        if par >= 0:
+            low[par] = min(low[par], low[v])
+            tcount[par] += tcount[v]
+            if low[v] >= disc[par] and tcount[v] == 0:
+                cut_children.append(v)
+    flat = dead.ravel()
+    for c in cut_children:
+        flat[order[disc[c]:end[c]]] = True
+    return dead
+
+
 # ---------------------------------------------------------------------------
 # Navigator: route + in-map path, updated every step
 # ---------------------------------------------------------------------------
@@ -506,6 +609,9 @@ class Navigator:
         # cutscene trigger, a mislabelled tile): map -> {(x, y): expiry step}.
         self.blocked: dict[int, dict] = {}
         self.abilities = frozenset()      # 'cut' / 'surf' when usable
+        self.dead_ends = set()            # explored areas that lead nowhere new
+        self.pockets = None               # dead-end sections of this map (bool grid)
+        self._pocket_step, self._pocket_version = -1000, -1
         self._plan_step = -1000
 
     def next_map(self):
@@ -543,6 +649,7 @@ class Navigator:
             self.path, self.hops = self.graph.route(
                 m, target, self.town, tile_map, (x, y) if self._settled_steps >= 4 else None,
                 self.abilities, blocked)
+            self.dead_ends = self.graph.dead_ends(tile_map, keep=set(self.path) | {target})
             nxt = self.next_map()
             self.exits = list(self.graph.links.get(m, {}).get(nxt, [])) if nxt is not None else []
             self._dist_key = None
@@ -561,6 +668,7 @@ class Navigator:
         elif not self.exits or grid is None:
             self.dist = None
             self._dist_key = None
+        self._update_pockets(m, x, y, grid, grid_version, new_map)
         self.steps_to_exit = self.distance_at(x, y)
         self.step_dir = first_step(self.dist, x, y) if self.dist is not None else None
         if self.steps_to_exit == 0 and grid is not None:
@@ -577,6 +685,40 @@ class Navigator:
     def block(self, m, x, y, steps=400) -> None:
         """Treat (x, y) on map m as a wall for a while."""
         self.blocked.setdefault(m, {})[(x, y)] = self._steps + steps
+
+    def _update_pockets(self, m, x, y, grid, grid_version, new_map) -> None:
+        """Dead-end sections of this map (see dead_pockets), refreshed when
+        the map changes and every 16 steps while it is being explored."""
+        if grid is None:
+            self.pockets = None
+            return
+        if not (new_map or self.pockets is None or self.pockets.shape != grid.shape
+                or (self._steps - self._pocket_step >= 16
+                    and grid_version != self._pocket_version)):
+            return
+        targets = np.zeros(grid.shape, dtype=bool)
+        h, w = grid.shape
+        for nb, exits in self.graph.links.get(m, {}).items():
+            if nb in self.dead_ends:
+                continue
+            for e in exits:
+                for ex, ey in _exit_squares(grid, e):
+                    targets[ey, ex] = True
+        walls = blocked_classes(self.abilities)
+        self.pockets = dead_pockets(grid, (x, y), targets, walls)
+        self._pocket_step, self._pocket_version = self._steps, grid_version
+
+    def in_dead_pocket(self, x, y) -> bool:
+        p = self.pockets
+        return p is not None and 0 <= y < p.shape[0] and 0 <= x < p.shape[1] and bool(p[y, x])
+
+    def dead_end_doors(self, m) -> set:
+        """Squares of map m whose warp leads into a known dead end."""
+        out = set()
+        for nb, exits in self.graph.links.get(m, {}).items():
+            if nb in self.dead_ends:
+                out.update((e[1], e[2]) for e in exits if e[0] == "warp")
+        return out
 
     def path_is_mapped(self, x, y, grid, limit=500) -> bool:
         """True if every square on the planned path from (x, y) to the exit
