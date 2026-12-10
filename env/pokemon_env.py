@@ -1045,13 +1045,31 @@ class PokemonBlueEnv(gymnasium.Env):
             walkable and re-planned around as they come into view), or
           * if no known exit leads that way, to the nearest edge of what has
             been seen, leaning toward the target, to explore.
-        Battles, menus and talking are left to the policy."""
+        Outside battle it also reads through text boxes (B), closes menus
+        the policy opened (B) and answers yes/no prompts: yes to the nurse,
+        no elsewhere (trades, buying, nicknames).  Battles and the naming
+        screen are left to the policy."""
         self.autopilot_mode = None
         if not self.autopilot:
             return None
         mem = self.pyboy.memory
         nav = self.nav
-        if is_in_battle(mem) or self.ui.state != U.FREE or self.ui.waiting:
+        if is_in_battle(mem) or self.evolving:
+            return None
+        st = self.ui.state
+        if st != U.FREE or self.ui.waiting:
+            if st in (U.TEXT, U.FREE, U.OTHER_MENU) and (self.ui.waiting or st == U.TEXT):
+                # B reads on like A does, but can't start the same
+                # conversation over again when the box closes.
+                self.autopilot_mode = "dialog"
+                return ACTIONS.index("b")
+            if st == U.YES_NO:
+                self.autopilot_mode = "dialog"
+                heal_here = Wd.service_of(nav.graph.tilesets.get(mem[MAP_ID])) == "heal"
+                return ACTIONS.index("a" if heal_here else "b")
+            if st in (U.START_MENU, U.LIST_MENU, U.PARTY_MENU, U.OTHER_MENU):
+                self.autopilot_mode = "dialog"
+                return ACTIONS.index("b")
             return None
         m = mem[MAP_ID]
         if m not in nav.graph.visited or self.tile_map.grid(m) is None:
@@ -1077,7 +1095,9 @@ class PokemonBlueEnv(gymnasium.Env):
             return None
         mem = self.pyboy.memory
         pos = (mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y])
-        talking = self.nav.talk_action is not None    # turning / pressing A doesn't move
+        # Turning / pressing A doesn't move, nor does pushing against the
+        # wall next to a door warp (that's how those warps are used).
+        talking = self.nav.talk_action is not None or self.nav.steps_to_exit == 0
         if self.autopilot_active and pos == self._auto_last_pos and self.ui.state == U.FREE \
                 and not talking:
             self._auto_fail += 1

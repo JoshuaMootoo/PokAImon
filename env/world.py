@@ -285,6 +285,25 @@ class WorldGraph:
                 sqs.extend(cells)
             return frozenset(sqs)
 
+        def merge_connected(nb, exact):
+            """Join landing squares of nb that are walkable to each other
+            (a gate's two door squares, a wide exit): they are one way on."""
+            items = list(exact.items())
+            grid = tile_map.grid(nb) if tile_map is not None else None
+            if grid is None or len(items) < 2:
+                return items
+            merged = []
+            for arr, es in items:
+                for k, (arr2, es2) in enumerate(merged):
+                    sq = next(iter(arr))
+                    seen = reachable(grid, arr2, abilities, set(blocked.get(nb, ())))
+                    if seen[sq[1], sq[0]] if (0 <= sq[0] < grid.shape[1] and 0 <= sq[1] < grid.shape[0]) else False:
+                        merged[k] = (arr2 | arr, es2 + es)
+                        break
+                else:
+                    merged.append((arr, list(es)))
+            return merged
+
         def groups(m):
             """[(neighbour, exits, arrival)]: m's exits to each neighbour,
             split by where they land.  Cave floors are joined by several
@@ -299,7 +318,7 @@ class WorldGraph:
                         rest.append(e)
                     else:
                         exact.setdefault(arr, []).append(e)
-                for arr, es in exact.items():
+                for arr, es in merge_connected(nb, exact):
                     out.append((nb, tuple(es), arr))
                 if rest:
                     out.append((nb, tuple(rest), arrival_in(nb, m)))
@@ -733,6 +752,7 @@ class Navigator:
         self._steps = 0
         self._bfs_step = -100
         self._settled_steps = 0
+        self._exit_try_key, self._exit_tries = None, 0
         # Squares the autopilot bumped into (an NPC standing still, a
         # cutscene trigger, a mislabelled tile): map -> {(x, y): expiry step}.
         self.blocked: dict[int, dict] = {}
@@ -849,8 +869,10 @@ class Navigator:
                 and self._settled_steps >= 4 and self._steps - self._plan_step >= 8):
             self._plan_step = -1000       # the exit can't be reached from here: re-plan next step
         self.step_dir = first_step(self.dist, x, y) if self.dist is not None else None
+        if self.steps_to_exit != 0:
+            self._exit_try_key = None
         if self.steps_to_exit == 0 and grid is not None:
-            self.step_dir = self._exit_dir(x, y, grid.shape)
+            self.step_dir = self._exit_dir(x, y, grid)
         if self.mode == "visit" and self.step_dir is None:
             # Can't get to those doors from here: carry on with the route
             # (and plan its path now, not on the next step, where the same
@@ -865,7 +887,7 @@ class Navigator:
             self.steps_to_exit = self.distance_at(x, y)
             self.step_dir = first_step(self.dist, x, y) if self.dist is not None else None
             if self.steps_to_exit == 0 and grid is not None:
-                self.step_dir = self._exit_dir(x, y, grid.shape)
+                self.step_dir = self._exit_dir(x, y, grid)
         if self.mode == "visit" and self.steps_to_exit > 0 and self.dist is not None:
             self.visit_map = self._door_owner(m, x, y)
         if self.mode == "visit" and self.visit_map is not None:
@@ -1163,21 +1185,42 @@ class Navigator:
             x, y = x + dx, y + dy
         return False
 
-    def _exit_dir(self, x, y, shape):
+    def _exit_dir(self, x, y, grid):
         """On the exit square: which way to press to leave.  Edges: off the
-        edge.  Door mats on a building's bottom row: down.  Stairs and other
-        warps trigger by standing on them."""
-        h, w = shape
+        edge.  Warps: the game warps you when you push against something
+        solid while standing on one (door mats, the back door of a house),
+        so push toward the walls around it in turn; if none of those works,
+        step off so the next step walks back onto it (stairs and ladders
+        trigger when stepped on)."""
+        h, w = grid.shape
         for e in self.exits:
             if e[0] in ("N", "S", "W", "E"):
                 if (e[0] == "N" and y == 0) or (e[0] == "S" and y == h - 1) \
                         or (e[0] == "W" and x == 0) or (e[0] == "E" and x == w - 1):
                     return {"N": "up", "S": "down", "W": "left", "E": "right"}[e[0]]
             elif (e[1], e[2]) == (x, y):
-                if y == h - 1:
-                    return "down"
-                if y == 0:
-                    return "up"
+                push, off = [], []
+                for d in ("down", "up", "left", "right"):
+                    dx, dy = STEP[d]
+                    nx, ny = x + dx, y + dy
+                    if not (0 <= nx < w and 0 <= ny < h):
+                        push.append(d)          # off the map: always solid
+                    elif grid[ny, nx] in (T.WALL, T.TREE, T.WATER, T.SIGN):
+                        push.append(d)
+                    elif grid[ny, nx] != T.UNKNOWN:
+                        off.append(d)
+                options = push + off[:1]
+                if not options:
+                    return None
+                key = (self.map_id, x, y)
+                if key != self._exit_try_key:
+                    self._exit_try_key, self._exit_tries = key, 0
+                self._exit_tries += 1
+                if self._exit_tries > 24:
+                    return None                 # it won't open: leave it to the policy
+                # Two presses per direction (the first may only turn the
+                # player to face it).
+                return options[((self._exit_tries - 1) // 2) % len(options)]
         return None
 
     def distance_at(self, x, y) -> int:

@@ -131,7 +131,16 @@ tile map it has built:
   leaning toward the target's direction on the Town Map
   (dashboard: EXPLORING).
 
-Battles, menus, talking and the goal area itself are left to the AI. If a
+Every door, ladder and warp it uses is remembered with where it leads and
+which square it lands on (saves/live/world_map.json), so the planner knows
+that Mt. Moon's ladders come out in different, separate parts of the next
+floor and picks the one that leads on. To go through a door it is standing
+on, it pushes against the wall next to it (how the game triggers doors and
+mats), trying each side in turn. Outside battle it also reads through text
+boxes (B), closes menus the AI opened, and answers yes/no prompts (yes to
+the nurse, no to trades and purchases).
+
+Battles, the naming screen and the goal area itself are left to the AI. If a
 step keeps bumping into something (an NPC, a locked door), that square is
 treated as blocked for a while and the AI gets control back. The route
 planner only uses exits that can be walked to from where the bot entered

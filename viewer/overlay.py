@@ -879,7 +879,8 @@ class Overlay:
             # Walking a mapped route (or to unexplored ground), not the policy's own moves
             mode = getattr(self.env, "autopilot_mode", None)
             label, bg = {"explore": ("EXPLORING", YELLOW), "visit": ("VISITING", YELLOW),
-                         "talk": ("TALKING", ACCENT), "heal": ("HEALING", RED)
+                         "talk": ("TALKING", ACCENT), "dialog": ("TALKING", ACCENT),
+                         "heal": ("HEALING", RED)
                          }.get(mode, ("AUTOPILOT", GREEN))
             items.append((label, (10, 14, 26), bg))
         if self.muted:
