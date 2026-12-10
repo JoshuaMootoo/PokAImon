@@ -208,6 +208,9 @@ class TileMap:
 
     def __init__(self):
         self.maps: dict[int, np.ndarray] = {}
+        # Squares the player has walked onto: walkable whatever the screen
+        # reading says (a tile the lookup gets wrong must not wall off a path).
+        self.walked: dict[int, set] = {}
         self.version = 0     # bumped whenever a stored square changes
         self.new_squares = 0  # squares seen for the first time by the last record()
 
@@ -248,8 +251,24 @@ class TileMap:
         self.new_squares = int(((old == UNKNOWN) & (patch != UNKNOWN)).sum())
         if not np.array_equal(old, patch):
             grid[y0 + r0:y0 + r1, x0 + c0:x0 + c1] = patch
+            self._apply_walked(map_id)
             self.version += 1
         return True
+
+    def mark_walked(self, map_id: int, x: int, y: int) -> None:
+        """The player stood on (x, y): it is walkable."""
+        self.walked.setdefault(map_id, set()).add((x, y))
+        self._apply_walked(map_id, [(x, y)])
+
+    def _apply_walked(self, map_id, squares=None) -> None:
+        grid = self.maps.get(map_id)
+        if grid is None:
+            return
+        h, w = grid.shape
+        for x, y in (squares if squares is not None else self.walked.get(map_id, ())):
+            if 0 <= x < w and 0 <= y < h and grid[y, x] in (WALL, TREE, UNKNOWN):
+                grid[y, x] = FLOOR
+                self.version += 1
 
     @staticmethod
     def _resized(grid, h, w):

@@ -504,6 +504,9 @@ class PokemonBlueEnv(gymnasium.Env):
         self.nav.map_entries = {m: c for m, c in meta.get("map_entries", [])}
         for a, b, n in T.repair_warp_smears(self.tile_map, self.nav.graph.links):
             print(f"Tile map: cleared {n} squares of map {a} copied from map {b} during a warp")
+        # Every square it has walked on is walkable, whatever the screen said.
+        for (m, x, y) in self.tile_visit_count:
+            self.tile_map.mark_walked(m, x, y)
         self.nav.map_id = -1
         self.pyboy.tick(1, True)
         self._sync_trackers()
@@ -681,8 +684,11 @@ class PokemonBlueEnv(gymnasium.Env):
         # still, which made loitering anywhere familiar worth more than the
         # step cost.)
         tile = (mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y])
-        moved = self.prev_tile is not None and tile != self.prev_tile
+        prev = self.prev_tile
+        moved = prev is not None and tile != prev
         self.prev_tile = tile
+        if moved and prev[0] == tile[0] and abs(tile[1] - prev[1]) + abs(tile[2] - prev[2]) == 1:
+            self.tile_map.mark_walked(*tile)       # a real one-square step: walkable
         if moved:
             raw_count = self.tile_visit_count.get(tile, 0) + 1
             self.tile_visit_count[tile] = raw_count

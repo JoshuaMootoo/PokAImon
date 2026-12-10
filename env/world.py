@@ -217,18 +217,27 @@ class WorldGraph:
         blocked = blocked or {}
 
         def exits_from(m, arrival):
-            """Neighbours of m reachable from the arrival squares."""
+            """[(neighbour, cost)] of m reachable from the arrival squares.
+            Cost 1, or 3 when the way there crosses squares never seen (so
+            a route over known ground wins over a guess)."""
             links = self.links.get(m, {})
             grid = tile_map.grid(m) if tile_map is not None else None
             if grid is None or not arrival:
-                return list(links)
-            key = (m, arrival, abilities, int((grid != T.UNKNOWN).sum()),
+                return [(nb, 1) for nb in links]
+            key = (m, arrival, abilities, hash(grid.tobytes()),
                    tuple(sorted(blocked.get(m, ()))))
             hit = self._reach_cache.get(key)
             if hit is None:
-                seen = reachable(grid, arrival, abilities, set(blocked.get(m, ())))
-                hit = [nb for nb, exits in links.items()
-                       if any(_reaches(seen, grid, e) for e in exits)]
+                bl = set(blocked.get(m, ()))
+                seen = reachable(grid, arrival, abilities, bl)
+                known = np.where(grid == T.UNKNOWN, T.WALL, grid).astype(grid.dtype)
+                seen_known = reachable(known, arrival, abilities, bl)
+                hit = []
+                for nb, exits in links.items():
+                    if any(_reaches(seen_known, known, e) for e in exits):
+                        hit.append((nb, 1))
+                    elif any(_reaches(seen, grid, e) for e in exits):
+                        hit.append((nb, 3))
                 if len(self._reach_cache) > 512:
                     self._reach_cache.clear()
                 self._reach_cache[key] = hit
@@ -288,12 +297,12 @@ class WorldGraph:
                 if est < end_cost:
                     end, end_cost = st, est
                 continue
-            for nb in exits_from(m, arrival):
+            for nb, cost in exits_from(m, arrival):
                 need = BADGE_GATES.get(nb, 0)
                 if badges & need != need:
                     continue                  # the game won't let you in yet
                 nst = (nb, arrival_in(nb, m))
-                ng = g + 1
+                ng = g + cost
                 if ng < best.get(nst, 1e9):
                     best[nst] = ng
                     prev[nst] = st
