@@ -246,6 +246,8 @@ class PokemonBlueEnv(gymnasium.Env):
         self.tile_map = T.TileMap()
         self.view = None                   # last read_view(): squares on screen
         self._tiles_map, self._tiles_settled = -1, 0
+        self._frames = 0                  # frames emulated so far
+        self._tiles_map_frame = 0         # frame the current map id was first seen
         # What the game's UI shows (menu, text box, battle menu, ...) and for
         # how many steps it has shown it.
         self.ui = U.UIState()
@@ -500,6 +502,8 @@ class PokemonBlueEnv(gymnasium.Env):
             with open(world_path) as f:
                 self.nav.graph = Wd.WorldGraph.from_json(json.load(f))
         self.nav.map_entries = {m: c for m, c in meta.get("map_entries", [])}
+        for a, b, n in T.repair_warp_smears(self.tile_map, self.nav.graph.links):
+            print(f"Tile map: cleared {n} squares of map {a} copied from map {b} during a warp")
         self.nav.map_id = -1
         self.pyboy.tick(1, True)
         self._sync_trackers()
@@ -523,6 +527,7 @@ class PokemonBlueEnv(gymnasium.Env):
         self._tick(1, render=True)                     # final frame updates screen buffer
 
     def _tick(self, frames: int, render: bool):
+        self._frames += frames
         if not self.live:
             self.pyboy.tick(frames, render)
             return
@@ -581,8 +586,12 @@ class PokemonBlueEnv(gymnasium.Env):
         m = mem[MAP_ID]
         if m != self._tiles_map:
             self._tiles_map, self._tiles_settled = m, 0
+            self._tiles_map_frame = self._frames
         self._tiles_settled += 1
-        if self._tiles_settled < 4:
+        # Settled checks can come twice a step (after the move and after the
+        # walk finishes), so also insist on ~1.5 s of frames since the map id
+        # changed: the old screen lingers for about 33.
+        if self._tiles_settled < 4 or self._frames - self._tiles_map_frame < 96:
             return
         view = T.read_view(mem)
         if self.tile_map.record(mem, view):

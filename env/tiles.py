@@ -308,6 +308,43 @@ class TileMap:
 # Observation
 # ---------------------------------------------------------------------------
 
+def repair_warp_smears(tile_map: "TileMap", links: dict) -> list:
+    """Undo squares a map change painted into the wrong map.
+
+    Leaving a small map (a gate, a house) by a door, the map id can switch
+    to the big map outside a moment before the screen and the player's
+    coordinates do; a view recorded then copies the small map's squares
+    into the big one at the small map's own coordinates (its top-left
+    corner).  Spot that: a big map whose corner matches a door-linked small
+    map square for square (20+ seen squares, 90%+ equal, walls and a door
+    among them) gets those squares reset to unseen.  Returns the
+    (map, linked map, squares reset) repaired."""
+    fixed = []
+    for a, nbs in links.items():
+        ga = tile_map.grid(a)
+        if ga is None:
+            continue
+        for b, exits in nbs.items():
+            gb = tile_map.grid(b)
+            if gb is None or not any(e[0] == "warp" for e in exits):
+                continue
+            hb, wb = gb.shape
+            if ga.shape[0] <= hb and ga.shape[1] <= wb:
+                continue                       # only a smaller map smears into a bigger one
+            h, w = min(hb, ga.shape[0]), min(wb, ga.shape[1])
+            ra, rb = ga[:h, :w], gb[:h, :w]
+            both = (ra != UNKNOWN) & (rb != UNKNOWN)
+            same = both & (ra == rb)
+            if same.sum() < 20 or same.sum() < 0.9 * both.sum():
+                continue
+            if not ((ra[same] == WARP).any() and (ra[same] == WALL).any()):
+                continue
+            ra[same] = UNKNOWN
+            tile_map.version += 1
+            fixed.append((a, b, int(same.sum())))
+    return fixed
+
+
 def local_obs(view: np.ndarray | None, novelty: np.ndarray | None) -> np.ndarray:
     """(OBS_CHANNELS, 9, 9) float32: one-hot tile classes around the player,
     plus a plane saying how rarely each square has been stood on (1 = never).
