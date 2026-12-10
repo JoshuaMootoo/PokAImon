@@ -1191,13 +1191,31 @@ class Overlay:
         # Level beside the name when both fit; otherwise it moves down to the
         # type row so the name keeps its full width.
         lv_on_name = self.font(14, True).size(sname)[0] <= right - lv.get_width() - S(6) - x
-        name = self._fit(sname, 17, True, right - x - (lv.get_width() + S(6) if lv_on_name else 0),
-                         name_color, min_size=12)
-        hp = self.font(11).render(f"{mon['cur_hp']}/{mon['max_hp']}", True, MUTED)
-        chip_h = self.font(11).get_height() + S(6)
+        name_w = right - x - (lv.get_width() + S(6) if lv_on_name else 0)
         xp_h = max(2, S(4))
-        block = name.get_height() + S(4) + chip_h + S(8) + max(S(7), hp.get_height()) + S(5) + xp_h
-        y0 = r.top + max(S(4), (r.height - block) // 2)
+        bar_h = max(3, S(7))
+        # Name, type row, HP bar, XP bar stacked; with the HP numbers and an
+        # "XP" label to the right.  Fonts measure differently per system
+        # (Segoe UI is ~1/3 taller than most), so try roomier layouts first
+        # and take the first whose height fits the slot.
+        avail = r.height - 2 * S(5)
+        for name_size, chip_size, g_name, g_chip, show_xp in (
+                (17, 11, 4, 8, True), (15, 11, 3, 6, True), (15, 10, 2, 4, True),
+                (14, 10, 2, 3, False), (12, 9, 1, 2, False)):
+            name = self._fit(sname, name_size, True, name_w, name_color, min_size=min(12, name_size))
+            hp = self.font(chip_size).render(f"{mon['cur_hp']}/{mon['max_hp']}", True, MUTED)
+            xp_txt = self.font(max(8, chip_size - 1)).render("XP", True, XP_BLUE)
+            chip_h = self.font(chip_size).get_height() + S(6)
+            hp_row = max(bar_h, hp.get_height())
+            # gap between the HP and XP bars: enough that their labels don't touch
+            g_xp = max(S(4), (hp.get_height() + xp_txt.get_height()) // 2 - bar_h // 2 - xp_h // 2) \
+                if show_xp else S(4)
+            tail = max(xp_h, xp_txt.get_height()) if show_xp else xp_h
+            block = (name.get_height() + g_name + chip_h + g_chip + hp_row // 2 + bar_h // 2
+                     + g_xp + (xp_h + tail) // 2)
+            if block <= avail:
+                break
+        y0 = r.top + max(S(5), (r.height - block) // 2)
         card.blit(name, (x, y0))
         lv_x = right - lv.get_width()
         if lv_on_name:
@@ -1205,16 +1223,16 @@ class Overlay:
         else:
             lv_x = right + S(8)          # nothing on the name row to keep clear of
         status = status_label(mon["status"], fainted)
-        status_w = self.font(11, True).size(status[0])[0] + S(20) if status else 0
+        status_w = self.font(chip_size, True).size(status[0])[0] + S(20) if status else 0
         if status:
             sx = lv_x - S(8) - status_w
             if sx > x + name.get_width() + S(6):     # room on the name row
                 self._chip(card, status[0], sx, y0 + (name.get_height() - chip_h) // 2,
-                           (10, 12, 24), status[1], size=11)
+                           (10, 12, 24), status[1], size=chip_size)
                 status = None                        # placed
 
         # type chips + status
-        chip_y = y0 + name.get_height() + S(4)
+        chip_y = y0 + name.get_height() + g_name
         cx = x
         types = []
         for t in mon["types"]:
@@ -1228,27 +1246,28 @@ class Overlay:
             right_chips = right
         reserve = status_w + S(5) if status else 0  # keep room for the status chip
         for tn in types:
-            if cx + self.font(11).size(tn.upper())[0] + S(20) + reserve > right_chips:
+            if cx + self.font(chip_size).size(tn.upper())[0] + S(20) + reserve > right_chips:
                 break
             chip = self._chip(card, tn.upper(), cx, chip_y, TEXT,
-                              _lerp(TYPE_COLORS[tn], (30, 30, 40), 0.25), size=11, bold=False)
+                              _lerp(TYPE_COLORS[tn], (30, 30, 40), 0.25), size=chip_size, bold=False)
             cx = chip.right + S(5)
         if status:
-            self._chip(card, status[0], cx, chip_y, (10, 12, 24), status[1], size=11)
+            self._chip(card, status[0], cx, chip_y, (10, 12, 24), status[1], size=chip_size)
 
         # HP bar
         frac = mon["cur_hp"] / mon["max_hp"] if mon["max_hp"] else 0.0
-        hp_y = chip_y + chip_h + S(8) + max(S(7), hp.get_height()) // 2
-        bar = pygame.Rect(x, hp_y - max(3, S(7)) // 2, right - x - hp.get_width() - S(8), max(3, S(7)))
+        hp_y = chip_y + chip_h + g_chip + hp_row // 2
+        label_w = max(hp.get_width(), xp_txt.get_width() if show_xp else 0)
+        bar = pygame.Rect(x, hp_y - bar_h // 2, right - x - label_w - S(8), bar_h)
         self._bar(card, bar, frac, _hp_color(frac))
         card.blit(hp, (right - hp.get_width(), hp_y - hp.get_height() // 2))
 
         # XP bar: progress from this level to the next
         xp_frac = self.growth.level_progress(mon["species"], mon["level"], mon["xp"])
-        xp_bar = pygame.Rect(x, bar.bottom + S(5), bar.width, xp_h)
+        xp_bar = pygame.Rect(x, bar.bottom + g_xp, bar.width, xp_h)
         self._bar(card, xp_bar, xp_frac, XP_BLUE)
-        xp_txt = self.font(10).render("XP", True, XP_BLUE)
-        card.blit(xp_txt, (right - hp.get_width(), xp_bar.centery - xp_txt.get_height() // 2))
+        if show_xp:
+            card.blit(xp_txt, (right - label_w, xp_bar.centery - xp_txt.get_height() // 2))
 
     def _map_card(self, panel, x, y, w, h):
         """What every square of the current area is, as far as the AI has seen.
