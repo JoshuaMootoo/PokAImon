@@ -1091,8 +1091,12 @@ class PokemonBlueEnv(gymnasium.Env):
         stops you), mark that square blocked for a while and hand control
         back to the policy for a few dozen moves."""
         if self._auto_cooldown > 0:
+            # The AI has the controls after a bump, but text boxes and
+            # stray menus are still read through / closed for it (a bump
+            # into a sign or a person usually opens one).
             self._auto_cooldown -= 1
-            return None
+            move = self._autopilot_check()
+            return move if self.autopilot_mode == "dialog" else None
         mem = self.pyboy.memory
         pos = (mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y])
         # Turning / pressing A doesn't move, nor does pushing against the
