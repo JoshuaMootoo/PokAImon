@@ -221,6 +221,7 @@ class PokemonBlueEnv(gymnasium.Env):
         # Hooks flag when it starts and ends so step() never presses B then.
         self.evolving = False
         self.healing = False              # heading to a Pokemon Center
+        self._nav_errors = set()
         self._heal_key, self._heal_center = None, None
         self._evo_b_blocked = False
         self.pyboy.hook_register(0x1E, 0x7DE9, self._evo_hook, True)    # EvolveMon
@@ -562,8 +563,7 @@ class PokemonBlueEnv(gymnasium.Env):
         self._update_tiles()
         self._update_ui()
         mem = self.pyboy.memory
-        self.nav.update(mem, self.tile_map, self._nav_target(mem), self.tile_map.version,
-                        heal=self.healing)
+        self._nav_update(mem)
         battle_vec, self.moves = B.obs_vector(mem, self.move_data,
                                               self.ui.state == U.BATTLE_MOVES)
         obs = {
@@ -887,8 +887,7 @@ class PokemonBlueEnv(gymnasium.Env):
             n += 1
         self._tick(1, render=True)
         self._update_tiles()
-        self.nav.update(mem, self.tile_map, self._nav_target(mem), self.tile_map.version,
-                        heal=self.healing)
+        self._nav_update(mem)
 
     def _avoid_known_wall(self, action: int) -> int:
         """If the policy walks into a square the tile log already knows is a
@@ -958,6 +957,20 @@ class PokemonBlueEnv(gymnasium.Env):
         self._no_pp_pick = True
         target = min(with_pp, key=lambda i: abs(i - c))
         return ACTIONS.index("down" if target > c else "up")
+
+    def _nav_update(self, mem) -> None:
+        """Navigator update; a bug in it must never take a training worker
+        down, so errors are printed (once per kind) and the step goes on."""
+        try:
+            self.nav.update(mem, self.tile_map, self._nav_target(mem), self.tile_map.version,
+                            heal=self.healing)
+        except Exception as e:                    # noqa: BLE001
+            key = f"{type(e).__name__}: {e}"
+            if key not in self._nav_errors:
+                self._nav_errors.add(key)
+                import traceback
+                print(f"[navigator] {key} (ignored)\n{traceback.format_exc()}", flush=True)
+            self.nav.step_dir = self.nav.explore_dir = self.nav.talk_action = None
 
     def _nav_target(self, mem) -> int:
         """Where the navigator heads: the guide's target, or the nearest known

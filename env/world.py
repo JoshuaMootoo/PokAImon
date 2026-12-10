@@ -880,6 +880,11 @@ class Navigator:
         h, w = grid.shape
         walls = blocked_classes(self.abilities)
         occupied = {(nx, ny) for _i, nx, ny in npcs}
+        # Sprites can sit outside the map's squares (off the edge, or stale
+        # data right after a warp): only plan for ones inside it.
+        todo = [n for n in todo if 0 <= n[1] < w and 0 <= n[2] < h]
+        if not todo:
+            return
         spots = {}                              # standing square -> (npc, facing dir)
         for n in todo:
             _i, nx, ny = n
@@ -890,8 +895,10 @@ class Navigator:
                         continue
                     if grid[sy, sx] in walls or (sx, sy) in blocked:
                         continue
-                    if reach == 2 and grid[ny - dy, nx - dx] not in (T.WALL,):
-                        continue                # only across a counter
+                    if reach == 2:
+                        mx_, my_ = nx - dx, ny - dy
+                        if not (0 <= mx_ < w and 0 <= my_ < h) or grid[my_, mx_] != T.WALL:
+                            continue            # only across a counter
                     spots.setdefault((sx, sy), (n, name))
         if not spots:
             return
