@@ -174,6 +174,11 @@ class WorldGraph:
         self.visited: set[int] = set()
         self.talked: dict[int, set] = {}      # map -> NPC sprite indices talked to
         self.tilesets: dict[int, int] = {}
+        # Each map's warp table as the game stores it: [(x, y, dest map,
+        # dest warp index)].  A warp lands on the dest map's warp with that
+        # index, which tells which ladder of a cave floor you come out on.
+        self.warps: dict[int, list] = {}
+        self.first_exits = None   # exits of the first map change of the last route()
         self._reach_cache = {}
 
     def observe(self, mem) -> bool:
@@ -186,14 +191,18 @@ class WorldGraph:
             if conns & CONNECTION_BITS[d]:
                 links.setdefault(mem[W_CONNECTION_HEADERS[d]], []).append((d,))
         n = min(mem[W_NUM_WARPS], 32)
+        table = []
         for i in range(n):
             a = W_WARP_ENTRIES + 4 * i
-            y, x, dest = mem[a], mem[a + 1], mem[a + 3]
+            y, x, idx, dest = mem[a], mem[a + 1], mem[a + 2], mem[a + 3]
             if dest == LAST_MAP_DEST:
                 dest = mem[W_LAST_MAP]
+            table.append((x, y, dest, idx))
             if dest == m:
                 continue
             links.setdefault(dest, []).append(("warp", x, y))
+        warps_changed = self.warps.get(m) != table
+        self.warps[m] = table
         old = self.links.get(m)
         if m in self.visited and old is not None:
             # A warp back to "the last map" depends on how we came in: keep
@@ -205,7 +214,7 @@ class WorldGraph:
                     if e not in cur:
                         cur.append(e)
                         changed = True
-            return changed
+            return changed or warps_changed
         self.links[m] = links
         self.visited.add(m)
         return True
@@ -240,41 +249,28 @@ class WorldGraph:
         leads to Pewter City, but from the south half the only way there is
         through Viridian Forest."""
         import heapq
+        self.first_exits = None
         if start == target:
             return [start], 0
         blocked = blocked or {}
 
-        def exits_from(m, arrival):
-            """[(neighbour, cost)] of m reachable from the arrival squares.
-            Cost 1, or 3 when the way there crosses squares never seen (so
-            a route over known ground wins over a guess)."""
-            links = self.links.get(m, {})
-            grid = tile_map.grid(m) if tile_map is not None else None
-            if grid is None or not arrival:
-                return [(nb, 1) for nb in links]
-            key = (m, arrival, abilities, hash(grid.tobytes()),
-                   tuple(sorted(blocked.get(m, ()))))
-            hit = self._reach_cache.get(key)
-            if hit is None:
-                bl = set(blocked.get(m, ()))
-                seen = reachable(grid, arrival, abilities, bl)
-                known = np.where(grid == T.UNKNOWN, T.WALL, grid).astype(grid.dtype)
-                seen_known = reachable(known, arrival, abilities, bl)
-                hit = []
-                for nb, exits in links.items():
-                    if any(_reaches(seen_known, known, e) for e in exits):
-                        hit.append((nb, 1))
-                    elif any(_reaches(seen, grid, e) for e in exits):
-                        hit.append((nb, 3))
-                if len(self._reach_cache) > 512:
-                    self._reach_cache.clear()
-                self._reach_cache[key] = hit
-            return hit
+        def warp_arrival(m, e, nb):
+            """The square of nb a warp exit e of m lands on, if known."""
+            if e[0] != "warp":
+                return None
+            for x, y, dest, idx in self.warps.get(m, ()):
+                if (x, y) == (e[1], e[2]):
+                    table = self.warps.get(nb)
+                    if dest == nb and table and idx < len(table):
+                        return frozenset([table[idx][:2]])
+                    return None
+            return None
 
         def arrival_in(nb, frm):
             """Squares of nb where you come in from frm (its exits back to frm).
             For a map edge, only the squares known to be walkable (the gap in
-            the wall where the two maps join), if any are known."""
+            the wall where the two maps join), if any are known.  Used when
+            the exact landing square isn't known."""
             grid = tile_map.grid(nb) if tile_map is not None else None
             back = self.links.get(nb, {}).get(frm)
             if grid is None or not back:
@@ -288,6 +284,56 @@ class WorldGraph:
                     cells = known or cells
                 sqs.extend(cells)
             return frozenset(sqs)
+
+        def groups(m):
+            """[(neighbour, exits, arrival)]: m's exits to each neighbour,
+            split by where they land.  Cave floors are joined by several
+            ladders that come out in different, unconnected parts of the
+            next floor (Mt. Moon), so each ladder is its own way on."""
+            out = []
+            for nb, exits in self.links.get(m, {}).items():
+                exact, rest = {}, []
+                for e in exits:
+                    arr = warp_arrival(m, e, nb)
+                    if arr is None:
+                        rest.append(e)
+                    else:
+                        exact.setdefault(arr, []).append(e)
+                for arr, es in exact.items():
+                    out.append((nb, tuple(es), arr))
+                if rest:
+                    out.append((nb, tuple(rest), arrival_in(nb, m)))
+            return out
+
+        def exits_from(m, arrival):
+            """[(neighbour, cost, exits, arrival there)] of m reachable from
+            the arrival squares.  Cost 1, or 3 when the way there crosses
+            squares never seen (so a route over known ground wins over a
+            guess)."""
+            grid = tile_map.grid(m) if tile_map is not None else None
+            if grid is None or not arrival:
+                return [(nb, 1, es, arr) for nb, es, arr in groups(m)]
+            key = (m, arrival, abilities, hash(grid.tobytes()),
+                   tuple(sorted(blocked.get(m, ()))), len(self.warps))
+            hit = self._reach_cache.get(key)
+            if hit is None:
+                bl = set(blocked.get(m, ()))
+                seen = reachable(grid, arrival, abilities, bl)
+                known = np.where(grid == T.UNKNOWN, T.WALL, grid).astype(grid.dtype)
+                seen_known = reachable(known, arrival, abilities, bl)
+                hit = []
+                for nb, es, arr in groups(m):
+                    ok_known = [e for e in es if _reaches(seen_known, known, e)]
+                    if ok_known:
+                        hit.append((nb, 1, tuple(ok_known), arr))
+                        continue
+                    ok = [e for e in es if _reaches(seen, grid, e)]
+                    if ok:
+                        hit.append((nb, 3, tuple(ok), arr))
+                if len(self._reach_cache) > 512:
+                    self._reach_cache.clear()
+                self._reach_cache[key] = hit
+            return hit
 
         s0 = (start, frozenset([start_pos]) if start_pos else None)
         best = {s0: 0}
@@ -314,6 +360,7 @@ class WorldGraph:
                 # nowhere.
                 h = town.distance(m, target)
                 par = prev.get(st)
+                par = par[0] if par is not None else None
                 if par is not None and any(e[0] == "warp" for e in
                                            self.links.get(par[0], {}).get(m, [])):
                     if m >= FIRST_INDOOR_MAP and m not in PASS_THROUGH_MAPS:
@@ -325,23 +372,28 @@ class WorldGraph:
                 if est < end_cost:
                     end, end_cost = st, est
                 continue
-            for nb, cost in exits_from(m, arrival):
+            for nb, cost, es, arr in exits_from(m, arrival):
                 need = BADGE_GATES.get(nb, 0)
                 if badges & need != need:
                     continue                  # the game won't let you in yet
-                nst = (nb, arrival_in(nb, m))
+                nst = (nb, arr)
                 ng = g + cost
                 if ng < best.get(nst, 1e9):
                     best[nst] = ng
-                    prev[nst] = st
+                    prev[nst] = (st, es)
                     heapq.heappush(heap, (ng, tie, nst))
                     tie += 1
         if end_cost == float("inf"):          # nothing known leads anywhere
             return [start], float(town.distance(start, target)) + 1.0
-        path = [end]
+        path, via = [end], []
         while path[-1] != s0:
-            path.append(prev[path[-1]])
+            p, es = prev[path[-1]]
+            path.append(p)
+            via.append(es)
         path.reverse()
+        via.reverse()
+        if via:
+            self.first_exits = list(via[0])
         return [st[0] for st in path], end_cost
 
     # -- save / load ----------------------------------------------------
@@ -355,6 +407,7 @@ class WorldGraph:
                 "tileset": self.tilesets.get(m),
                 "service": service_of(self.tilesets.get(m)),
                 "talked": sorted(self.talked.get(m, ())),
+                "warps": [list(w) for w in self.warps.get(m, ())],
                 "links": [{"to": int(nb), "name": map_name(nb) if map_name else str(nb),
                            "exits": [list(e) for e in exits]}
                           for nb, exits in sorted(self.links[m].items())],
@@ -374,6 +427,8 @@ class WorldGraph:
                 g.tilesets[mid] = int(m["tileset"])
             if m.get("talked"):
                 g.talked[mid] = set(int(i) for i in m["talked"])
+            if m.get("warps"):
+                g.warps[mid] = [tuple(int(v) for v in w) for w in m["warps"]]
         return g
 
     def dead_ends(self, tile_map, keep=(), explored: float = 0.6) -> set:
@@ -758,7 +813,12 @@ class Navigator:
                 self.abilities, blocked, self.badges)
             self.dead_ends = self.graph.dead_ends(tile_map, keep=set(self.path) | {target})
             nxt = self.next_map()
-            self.exits = list(self.graph.links.get(m, {}).get(nxt, [])) if nxt is not None else []
+            if nxt is None:
+                self.exits = []
+            elif self.graph.first_exits:
+                self.exits = list(self.graph.first_exits)
+            else:
+                self.exits = list(self.graph.links.get(m, {}).get(nxt, []))
             self._dist_key = None
         grid = tile_map.grid(m)
         blocked = self._blocked_here(m)

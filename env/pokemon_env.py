@@ -281,6 +281,8 @@ class PokemonBlueEnv(gymnasium.Env):
         self.prev_tile = None
         self.prev_enemy_hp: float = 0.0
         self.prev_nav = None               # (map, x, y, hops, target, field key)
+        self._best_hops = float("inf")     # fewest areas to the target so far
+        self._pending_hops = None          # (hops before a map change, new map)
 
     # ------------------------------------------------------------------
     # Gymnasium API
@@ -1095,6 +1097,14 @@ class PokemonBlueEnv(gymnasium.Env):
         return move
 
     def _route_reward(self, mem) -> float:
+        """Reward for getting closer to the guide's target.
+
+        Changing map pays nav_map_reward per area closer, but only once the
+        new map's route has been planned from where the player really
+        stands (a plan made on arrival can be over-hopeful), and only for
+        getting closer than ever before for this target: hopping back and
+        forth between two areas (a ladder pair in Mt. Moon) must not pay
+        each time.  Moving away still costs."""
         nav = self.nav
         if is_in_battle(mem):
             return 0.0
@@ -1106,13 +1116,33 @@ class PokemonBlueEnv(gymnasium.Env):
             # keeps the current map off the list).
             self._prev_dead_ends = nav.dead_ends
         if prev is None or prev[4] != nav.target:
+            self._best_hops = nav.hops
+            self._pending_hops = None
             return 0.0              # first step, or the guide just moved on
+        reward = 0.0
         if prev[0] != m:
-            gain = float(np.clip(prev[3] - nav.hops, -1.0, 1.0)) * self.nav_map_reward
+            if self._pending_hops is None:
+                self._pending_hops = (prev[3], m)
+            else:
+                self._pending_hops = (self._pending_hops[0], m)
             if m in self._prev_dead_ends and m != nav.target:
-                gain -= self.dead_end_penalty
+                reward -= self.dead_end_penalty
             self._prev_dead_ends = nav.dead_ends
-            return gain
+            if m == nav.target and self._best_hops > 0:
+                # Arrived: no need to wait for a plan (the guide may move on
+                # to the next target right away).
+                reward += float(min(self._best_hops, 1.0)) * self.nav_map_reward
+                self._best_hops, self._pending_hops = 0.0, None
+            return reward
+        if self._pending_hops is not None and nav._settled_steps >= 4:
+            before = self._pending_hops[0]
+            self._pending_hops = None
+            if nav.hops > before:
+                reward += float(max(before - nav.hops, -1.0)) * self.nav_map_reward
+            elif nav.hops < self._best_hops:
+                reward += float(min(self._best_hops - nav.hops, 1.0)) * self.nav_map_reward
+            self._best_hops = min(self._best_hops, nav.hops)
+            return reward
         if (prev[1], prev[2]) == (x, y) or prev[5] != nav._dist_key:
             return 0.0
         before, after = nav.distance_at(prev[1], prev[2]), nav.distance_at(x, y)
