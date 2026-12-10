@@ -744,6 +744,10 @@ class Navigator:
                 self.badges, changed = mem[W_OBTAINED_BADGES], True
         x, y = mem[W_X_COORD], mem[W_Y_COORD]
         replan = self._steps - self._plan_step >= 64     # the tile log has grown
+        # On entering a map the route is first planned without knowing where
+        # the player stands; plan again as soon as that is known, so exits
+        # that can't be walked to from here (Route 2's south half) are dropped.
+        replan = replan or self._settled_steps == 4
         if new_map or changed or replan or target != self.target or not self.path:
             self.map_id, self.target = m, target
             self._plan_step = self._steps
@@ -779,6 +783,9 @@ class Navigator:
             self._dist_key = None
         self._update_pockets(m, x, y, grid, grid_version, new_map)
         self.steps_to_exit = self.distance_at(x, y)
+        if (self.mode != "visit" and self.exits and self.dist is not None and self.steps_to_exit < 0
+                and self._settled_steps >= 4 and self._steps - self._plan_step >= 8):
+            self._plan_step = -1000       # the exit can't be reached from here: re-plan next step
         self.step_dir = first_step(self.dist, x, y) if self.dist is not None else None
         if self.steps_to_exit == 0 and grid is not None:
             self.step_dir = self._exit_dir(x, y, grid.shape)

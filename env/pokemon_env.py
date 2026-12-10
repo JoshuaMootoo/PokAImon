@@ -989,10 +989,11 @@ class PokemonBlueEnv(gymnasium.Env):
                 here = mem[MAP_ID]
                 if here in centers:
                     return here
-                key = (here, tuple(sorted(centers)))
+                key = (here, tuple(sorted(centers)), self.nav._settled_steps >= 4)
                 if self._heal_key != key:
+                    pos = (mem[PLAYER_X], mem[PLAYER_Y])
                     best = min(centers, key=lambda c: self.nav.graph.route(
-                        here, c, self.nav.town, self.tile_map, None, self.nav.abilities,
+                        here, c, self.nav.town, self.tile_map, pos, self.nav.abilities,
                         {}, self.nav.badges)[1])
                     self._heal_key, self._heal_center = key, best
                 return self._heal_center
