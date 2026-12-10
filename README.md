@@ -129,7 +129,10 @@ planner only uses exits that can be walked to from where the bot entered
 an area (Route 2's north edge can't be reached from its south half; the way
 is through Viridian Forest). Cut trees and water are never part of a path
 unless a party Pokémon knows Cut / Surf and the badge that allows it
-outside battle has been earned.
+outside battle has been earned. The autopilot leaves an area alone until at least half of
+it has been seen (or the bot has been through it 3 times), and every square
+seen for the first time pays a little (0.004, up to 0.04 a move), so new
+ground is worth looking around before heading on.
 
 **Rewards that caused loops (fixed).** The entropy bonus was 0.15, which kept
 the policy almost random (entropy 1.89 of a possible 1.95 after 30M steps);

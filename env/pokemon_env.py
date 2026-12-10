@@ -142,6 +142,8 @@ class PokemonBlueEnv(gymnasium.Env):
         nav_map_reward: float = 1.0,
         whiteout_penalty: float = 2.0,
         autopilot: bool = True,
+        reveal_reward: float = 0.004,
+        reveal_reward_cap: float = 0.04,
     ):
         super().__init__()
 
@@ -169,6 +171,12 @@ class PokemonBlueEnv(gymnasium.Env):
         # Autopilot: on a mapped area with a known way to the next exit, walk
         # the planned route instead of the policy's move (see _autopilot_move).
         self.autopilot = autopilot
+        # Curiosity: a little reward for every square seen for the first
+        # time (anywhere on screen, not just stood on), so unexplored parts
+        # of an area are worth going to look at.
+        self.reveal_reward = reveal_reward
+        self.reveal_reward_cap = reveal_reward_cap
+        self._revealed = 0
         self.autopilot_active = False
         self.last_action = 0
         self._auto_fail = 0
@@ -560,6 +568,7 @@ class PokemonBlueEnv(gymnasium.Env):
         view = T.read_view(mem)
         if self.tile_map.record(mem, view):
             self.view = view
+            self._revealed += self.tile_map.new_squares
 
     def _novelty(self) -> np.ndarray:
         """1 / sqrt(1 + times stood on) for each square of the 9x9 window."""
@@ -670,6 +679,11 @@ class PokemonBlueEnv(gymnasium.Env):
             reward -= 0.01
         elif self.steps_since_new_tile > 150:
             reward -= 0.003
+
+        # --- Seeing new ground ---
+        if self._revealed:
+            reward += min(self._revealed * self.reveal_reward, self.reveal_reward_cap)
+            self._revealed = 0
 
         # --- Route progress (env/world.py) ---
         # Getting closer to the exit that leads toward the guide's target
@@ -828,6 +842,14 @@ class PokemonBlueEnv(gymnasium.Env):
             return None
         m = mem[MAP_ID]
         if m not in nav.graph.visited or not nav.exits or nav.step_dir is None:
+            return None
+        # Leave a mostly unexplored area to the AI so it looks around first;
+        # the autopilot takes over once at least half of it has been seen or
+        # it has been through it a few times.
+        grid = self.tile_map.grid(m)
+        if grid is None:
+            return None
+        if nav.map_entries.get(m, 0) < 3 and (grid != T.UNKNOWN).mean() < 0.5:
             return None
         if nav.steps_to_exit > 0 and not nav.path_is_mapped(
                 mem[PLAYER_X], mem[PLAYER_Y], self.tile_map.grid(m)):

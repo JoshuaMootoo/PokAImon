@@ -209,6 +209,7 @@ class TileMap:
     def __init__(self):
         self.maps: dict[int, np.ndarray] = {}
         self.version = 0     # bumped whenever a stored square changes
+        self.new_squares = 0  # squares seen for the first time by the last record()
 
     def __len__(self):
         return sum(int((g != UNKNOWN).sum()) for g in self.maps.values())
@@ -244,6 +245,7 @@ class TileMap:
         old = grid[y0 + r0:y0 + r1, x0 + c0:x0 + c1]
         npc = patch == NPC
         patch[npc] = old[npc]          # keep what we knew under an NPC
+        self.new_squares = int(((old == UNKNOWN) & (patch != UNKNOWN)).sum())
         if not np.array_equal(old, patch):
             grid[y0 + r0:y0 + r1, x0 + c0:x0 + c1] = patch
             self.version += 1
