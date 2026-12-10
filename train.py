@@ -8,6 +8,12 @@ Usage:
     python train.py --reset-each-episode     # old behaviour: every episode restarts from init.state
 """
 
+# PySDL2 warns on stderr that it uses its bundled SDL2; PowerShell shows that
+# as a red NativeCommandError.  It's harmless, so hide it.
+import warnings
+warnings.filterwarnings("ignore", message="Using SDL2 binaries")
+
+
 import argparse
 import json
 import os

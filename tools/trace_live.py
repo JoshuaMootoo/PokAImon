@@ -8,6 +8,12 @@ moves the way stream.py does (policy, autopilot, wall swap...), and prints
 one line per move: map and square, what the policy chose, what was pressed
 and why, the autopilot mode and plan.  Ends with the squares visited most.
 """
+
+# PySDL2 warns on stderr that it uses its bundled SDL2; PowerShell shows that
+# as a red NativeCommandError.  It's harmless, so hide it.
+import warnings
+warnings.filterwarnings("ignore", message="Using SDL2 binaries")
+
 import collections
 import os
 import sys

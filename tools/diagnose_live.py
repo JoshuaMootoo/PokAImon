@@ -7,6 +7,12 @@ stream.py is not touched), plays a few B presses so the navigator settles,
 then reports where it is, where the guide wants it to go, the planned route
 and which autopilot condition is failing.
 """
+
+# PySDL2 warns on stderr that it uses its bundled SDL2; PowerShell shows that
+# as a red NativeCommandError.  It's harmless, so hide it.
+import warnings
+warnings.filterwarnings("ignore", message="Using SDL2 binaries")
+
 import os
 import sys
 

@@ -24,6 +24,12 @@ Keys: S settings (aspect ratio, sprite set, fullscreen, volume), M mute,
 F / F11 fullscreen, Q / Esc save and quit.  Settings live in settings.json.
 """
 
+# PySDL2 warns on stderr that it uses its bundled SDL2; PowerShell shows that
+# as a red NativeCommandError.  It's harmless, so hide it.
+import warnings
+warnings.filterwarnings("ignore", message="Using SDL2 binaries")
+
+
 import argparse
 import glob
 import json
