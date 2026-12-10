@@ -90,6 +90,8 @@ TOP = 76            # y where the game and the column start
 RIBBON = 40         # location line under the game
 COL_MIN = 470       # narrowest the right column may get
 UNDER_MIN = 190     # height kept for the map/stats row under the game (narrow layout)
+FILL_MIN_RATIO = 4 / 3   # "Fill window" keeps the canvas within these ratios
+FILL_MAX_RATIO = 21 / 9
 GAME_MAX_H = DESIGN_H - TOP - RIBBON - 8
 
 BADGE_INFO = [
@@ -247,8 +249,10 @@ class Overlay:
         win_w, win_h = self.window.get_size()
         ratio = ASPECT_RATIOS[self.settings["aspect"]]
         if ratio is None:
-            cw, ch = win_w, win_h
-        elif win_w / win_h > ratio:
+            # Fill the window, but only between 4:3 and 21:9: the layout is
+            # designed for that range, so a taller or wider window gets bars.
+            ratio = min(max(win_w / max(1, win_h), FILL_MIN_RATIO), FILL_MAX_RATIO)
+        if win_w / win_h > ratio:
             ch, cw = win_h, round(win_h * ratio)
         else:
             cw, ch = win_w, round(win_w / ratio)
@@ -605,7 +609,7 @@ class Overlay:
                 pygame.draw.rect(canvas, (18, 22, 40), btn, border_radius=S(8))
                 pygame.draw.rect(canvas, ACCENT if self._dropdown_open == i else CARD_EDGE, btn,
                                  width=max(1, S(1)), border_radius=S(8))
-                val = self.font(15, True).render(value, True, TEXT)
+                val = self._fit(value, 15, True, btn.width - S(40), TEXT, min_size=12)
                 canvas.blit(val, (btn.left + S(12), cy - val.get_height() // 2))
                 cx, a7 = btn.right - S(16), S(5)
                 pts = [(cx - a7, cy - a7 // 2), (cx + a7, cy - a7 // 2), (cx, cy + a7 // 2 + S(2))]
@@ -648,10 +652,23 @@ class Overlay:
             btn = dropdown_btns[row_i]
             options = self._dropdown_options(row_i)
             current = self.settings["aspect"] if row_i == 0 else self.settings["sprite_set"]
-            item_h = S(34) if len(options) <= 8 else S(28)
-            lst = pygame.Rect(btn.left, btn.bottom + S(4), btn.width, item_h * len(options) + S(8))
-            if lst.bottom > canvas.get_height() - S(8):          # open upwards if no room
+            n = len(options)
+            item_h = S(34) if n <= 8 else S(28)
+            below = canvas.get_height() - S(8) - (btn.bottom + S(4)) - S(8)
+            above = (btn.top - S(4)) - S(8) - S(8)
+            # Open downwards, else upwards, squeezing rows a little if needed;
+            # if neither side has room, use the whole height (covers the button).
+            if below >= n * S(22):
+                item_h = min(item_h, below // n)
+                lst = pygame.Rect(btn.left, btn.bottom + S(4), btn.width, item_h * n + S(8))
+            elif above >= n * S(22):
+                item_h = min(item_h, above // n)
+                lst = pygame.Rect(btn.left, 0, btn.width, item_h * n + S(8))
                 lst.bottom = btn.top - S(4)
+            else:
+                item_h = min(item_h, (canvas.get_height() - S(24)) // n)
+                lst = pygame.Rect(btn.left, 0, btn.width, item_h * n + S(8))
+                lst.centery = canvas.get_height() // 2
             pygame.draw.rect(canvas, (14, 18, 34), lst, border_radius=S(8))
             pygame.draw.rect(canvas, ACCENT, lst, width=max(1, S(1)), border_radius=S(8))
             hits = []
@@ -660,7 +677,8 @@ class Overlay:
                 if k == self._dropdown_pick:
                     pygame.draw.rect(canvas, SLOT, it, border_radius=S(6))
                 color = GOLD if key == current else TEXT
-                t = self.font(14, key == current).render(name, True, color)
+                t = self._fit(name, 14, key == current, it.width - S(20) - (S(80) if row_i == 1 else 0),
+                              color, min_size=11)
                 canvas.blit(t, (it.left + S(10), it.centery - t.get_height() // 2))
                 if row_i == 1 and is_installed(key):
                     mark = self.font(11).render("downloaded", True, GREEN)
@@ -668,9 +686,9 @@ class Overlay:
                 hits.append((it, row_i, ("option", key)))
             self._settings_hits = hits + self._settings_hits
 
-        hint = self.font(12).render(
+        hint = self._fit(
             "Up/Down choose   Left/Right change   Enter open list   D download sprites   S or Esc close",
-            True, MUTED)
+            12, False, box.width - S(32), MUTED, min_size=10)
         canvas.blit(hint, hint.get_rect(midbottom=(box.centerx, box.bottom - S(16))))
 
     # ------------------------------------------------------------------
@@ -729,8 +747,30 @@ class Overlay:
         pygame.draw.rect(surf, CARD_EDGE, surf.get_rect(), width=max(1, self.S(1)), border_radius=rad)
         return surf
 
-    def _label(self, surf, text, pos, color=MUTED):
-        surf.blit(self.font(12, True).render(text.upper(), True, color), pos)
+    def _label(self, surf, text, pos, color=MUTED, max_w=None):
+        if max_w is None:
+            surf.blit(self.font(12, True).render(text.upper(), True, color), pos)
+        else:
+            surf.blit(self._fit(text.upper(), 12, True, max_w, color, min_size=10), pos)
+
+    def _shorten(self, text, size, bold, max_w):
+        """text, cut with an ellipsis so it renders no wider than max_w."""
+        f = self.font(size, bold)
+        if f.size(text)[0] <= max_w:
+            return text
+        while len(text) > 1 and f.size(text.rstrip() + "…")[0] > max_w:
+            text = text[:-1]
+        return text.rstrip() + "…"
+
+    def _fit(self, text, size, bold, max_w, color, min_size=None):
+        """Render text no wider than max_w: shrink the font down to min_size
+        (default size - 4), then cut with an ellipsis."""
+        max_w = max(1, int(max_w))
+        lo = max(8, size - 4) if min_size is None else min_size
+        for s in range(size, lo - 1, -1):
+            if self.font(s, bold).size(text)[0] <= max_w:
+                return self.font(s, bold).render(text, True, color)
+        return self.font(lo, bold).render(self._shorten(text, lo, bold, max_w), True, color)
 
     def _chip(self, surf, text, x, y, fg, bg, size=12, right=False, bold=True):
         t = self.font(size, bold).render(text, True, fg)
@@ -781,41 +821,87 @@ class Overlay:
     # -- top bar -------------------------------------------------------
 
     def _draw_top_bar(self, s):
+        """LIVE + title + run timer on the left, status chips on the right.
+        When the canvas is narrow, items are trimmed step by step (subtitle,
+        sparkline, shorter chip text, ...) until the two sides don't touch."""
         S = self.S
         pulse = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(time.time() * 4))
         live = self._chip(s, "LIVE", S(24), S(22), TEXT, _lerp((90, 20, 30), RED, pulse))
         title = self.font(22, True).render("PokAImon", True, TEXT)
-        s.blit(title, (live.right + S(14), live.centery - title.get_height() // 2))
-        sx = live.right + S(26) + title.get_width()
+        sub = self.font(15).render("AI plays Pokémon Blue", True, MUTED)
+        W = s.get_width()
 
-        x = s.get_width() - S(24)
+        # (show subtitle, compact timer, show title, right-side trim level)
+        plans = [(True, False, True, 0), (False, False, True, 0), (False, True, True, 0)]
+        plans += [(False, True, True, lvl) for lvl in range(1, 5)]
+        plans += [(False, True, False, 4)]
+        for show_sub, compact, show_title, lvl in plans:
+            left = live.right + S(14)
+            if show_title:
+                left += title.get_width() + S(12)
+            if show_sub:
+                left += sub.get_width() + S(18)
+            timer_w = self._run_timer_width(compact)
+            if left + timer_w + S(12) + self._top_right_width(lvl) <= W - S(24):
+                break
+        x = live.right + S(14)
+        if show_title:
+            s.blit(title, (x, live.centery - title.get_height() // 2))
+            x += title.get_width() + S(12)
+        if show_sub:
+            s.blit(sub, (x, live.centery - sub.get_height() // 2))
+            x += sub.get_width() + S(18)
+        timer = self._run_timer(s, x, live.centery, compact)
+        self._draw_top_right(s, lvl, max_w=W - S(24) - timer.right - S(12))
+
+    def _top_right_items(self, lvl):
+        """Right-hand chips, outermost first: [(text, fg, bg)] and whether the
+        learning sparkline is shown.  Higher lvl = more compact."""
+        items = []
         flash = time.time() < self.model_flash_until
-        r = self._chip(s, self.model_label, x, S(22), (10, 14, 26) if flash else TEXT,
-                       ACCENT if flash else CARD_EDGE, right=True)
-        x = r.left - S(10)
+        model = self.model_label
+        if lvl >= 3 and model.startswith("Model: "):
+            model = model[len("Model: "):]
+        items.append((model, (10, 14, 26) if flash else TEXT, ACCENT if flash else CARD_EDGE))
+        spark = False
         if self.learning is not None:
-            x = self._learning_chip(s, x)
+            L = self.learning
+            now = L.get("training_now")
+            if lvl >= 2:
+                label = "LEARNING..." if now else "LEARNING"
+            else:
+                label = "LEARNING NOW..." if now else f"LEARNING · {L['updates']} updates"
+            items.append((label, TEXT, _lerp((20, 80, 45), GREEN, 0.6) if now else (30, 70, 50)))
+            spark = lvl < 1 and len(L.get("rewards") or []) >= 2
         if self.env.pyboy.memory[BATTLE_FLAG]:
-            r = self._chip(s, "IN BATTLE", x, S(22), TEXT, RED, right=True)
-            x = r.left - S(10)
+            items.append(("BATTLE" if lvl >= 4 else "IN BATTLE", TEXT, RED))
         elif getattr(self.env, "autopilot_active", False):
             # Walking a mapped route, not the policy's own moves
-            r = self._chip(s, "AUTOPILOT", x, S(22), (10, 14, 26), GREEN, right=True)
-            x = r.left - S(10)
+            items.append(("AUTOPILOT", (10, 14, 26), GREEN))
         if self.muted:
-            r = self._chip(s, "MUTED (M)", x, S(22), TEXT, DIM, right=True)
-            x = r.left - S(10)
+            items.append(("MUTED" if lvl >= 4 else "MUTED (M)", TEXT, DIM))
+        return items, spark
 
-        # Subtitle, then the run timer; drop the subtitle when space is short.
-        sub = self.font(15).render("AI plays Pokémon Blue", True, MUTED)
-        timer_x = sx + sub.get_width() + S(18)
-        compact = False
-        if timer_x + self._run_timer_width() > x:
-            timer_x = sx - S(4)
-            compact = timer_x + self._run_timer_width() > x
-        else:
-            s.blit(sub, (sx, live.centery - sub.get_height() // 2))
-        self._run_timer(s, timer_x, live.centery, compact)
+    def _top_right_width(self, lvl):
+        items, spark = self._top_right_items(lvl)
+        f = self.font(12, True)
+        w = sum(f.size(t)[0] + self.S(20) for t, _fg, _bg in items) + self.S(10) * (len(items) - 1)
+        if spark:
+            w += self.S(90) + self.S(12)
+        return w
+
+    def _draw_top_right(self, s, lvl, max_w):
+        S = self.S
+        items, spark = self._top_right_items(lvl)
+        x = s.get_width() - S(24)
+        over = self._top_right_width(lvl) - max_w
+        for i, (text, fg, bg) in enumerate(items):
+            if i == 0 and over > 0:          # last resort: cut the model label
+                text = self._shorten(text, 12, True, max(S(30), self.font(12, True).size(text)[0] - over))
+            r = self._chip(s, text, x, S(22), fg, bg, right=True)
+            x = r.left - S(10)
+            if spark and text.startswith("LEARNING"):
+                x = self._sparkline(s, x, r)
 
     def _run_timer_parts(self, compact=False):
         label = self.font(10, True).render("" if compact else "RUN TIME", True, MUTED)
@@ -848,29 +934,21 @@ class Overlay:
         s.blit(clock, (lx + label.get_width() + gap, r.centery - clock.get_height() // 2))
         return r
 
-    def _learning_chip(self, s, x):
-        """'LEARNING · n updates' chip with a sparkline of reward per update."""
+    def _sparkline(self, s, x, r):
+        """Reward per learning update, drawn left of the LEARNING chip."""
         S = self.S
-        L = self.learning
-        now = L.get("training_now")
-        label = "LEARNING NOW..." if now else f"LEARNING · {L['updates']} updates"
-        bg = _lerp((20, 80, 45), GREEN, 0.6) if now else (30, 70, 50)
-        r = self._chip(s, label, x, S(22), TEXT, bg, right=True)
-        x = r.left - S(10)
-        rewards = L.get("rewards") or []
-        if len(rewards) >= 2:
-            w, h = S(90), r.height
-            box = pygame.Rect(x - w, r.top, w, h)
-            lo, hi = min(rewards), max(rewards)
-            span = (hi - lo) or 1.0
-            pts = [(box.left + i * (w - 1) / (len(rewards) - 1),
-                    box.bottom - S(3) - (v - lo) / span * (h - S(6)))
-                   for i, v in enumerate(rewards)]
-            pygame.draw.aalines(s, GREEN, False, pts)
-            tip = self.font(10).render("reward / update", True, MUTED)
-            s.blit(tip, (box.left, box.bottom + S(2)))
-            x = box.left - S(12)
-        return x
+        rewards = self.learning.get("rewards") or []
+        w, h = S(90), r.height
+        box = pygame.Rect(x - w, r.top, w, h)
+        lo, hi = min(rewards), max(rewards)
+        span = (hi - lo) or 1.0
+        pts = [(box.left + i * (w - 1) / (len(rewards) - 1),
+                box.bottom - S(3) - (v - lo) / span * (h - S(6)))
+               for i, v in enumerate(rewards)]
+        pygame.draw.aalines(s, GREEN, False, pts)
+        tip = self.font(10).render("reward / update", True, MUTED)
+        s.blit(tip, (box.left, box.bottom + S(2)))
+        return box.left - S(12)
 
     # -- game ----------------------------------------------------------
 
@@ -914,8 +992,7 @@ class Overlay:
         if ui.state == ui_mod.BATTLE_MOVES and 0 <= ui.cursor < len(self.env.moves):
             # What the highlighted move does: "Water Gun · 40 pow · super"
             label = battle_mod.describe(self.env.moves[ui.cursor]) or label
-        if len(label) > 34:
-            label = label[:33] + "…"
+        label = self._shorten(label, 12, True, gr.right - (gr.left + used + S(12)) - S(20))
         color = UI_COLORS.get(ui.state, UI_MENU_COLOR)
         if ui.waiting:
             color = (150, 120, 30)
@@ -940,11 +1017,13 @@ class Overlay:
         self.toasts = [t for t in self.toasts if now - t[2] < 7.0]
         gr = self._game_rect()
         y = gr.bottom - S(16)
+        prev_clip = s.get_clip()
+        s.set_clip(gr)                   # toasts stay on the game, even mid-slide
         for text, color, created in reversed(self.toasts):
             age = now - created
             alpha = 255 if age < 5.5 else int(255 * (7.0 - age) / 1.5)
             slide = max(0.0, 1.0 - age / 0.25)
-            t = self.font(17, True).render(text, True, TEXT)
+            t = self._fit(text, 17, True, gr.width - S(32) - S(34), TEXT, min_size=13)
             w, h = t.get_width() + S(34), t.get_height() + S(14)
             box = pygame.Surface((w, h), pygame.SRCALPHA)
             pygame.draw.rect(box, (10, 12, 24, 225), box.get_rect(), border_radius=S(10))
@@ -953,6 +1032,7 @@ class Overlay:
             box.set_alpha(alpha)
             y -= h + S(8)
             s.blit(box, (gr.left + S(16) - int(slide * S(40)), y))
+        s.set_clip(prev_clip)
 
     # -- panels --------------------------------------------------------
 
@@ -989,17 +1069,16 @@ class Overlay:
         W = panel.get_width()
         card = self._card(W, S(150))
         self._label(card, f"Milestone {g.milestone_index} of {NUM_MILESTONES - 1}", (S(18), S(12)))
-        card.blit(self.font(24, True).render(milestone_title(g.milestone_name), True, TEXT), (S(18), S(27)))
+        card.blit(self._fit(milestone_title(g.milestone_name), 24, True, W - S(36), TEXT, min_size=18),
+                  (S(18), S(27)))
         heading = f"Heading for  {map_name(g.target_map_id)}"
         route = self.env.route_text()
         if route and not route.startswith(map_name(g.target_map_id)):
             heading += f"   ·   next: {route}"
         elif route:
             heading = f"Heading for  {route}"
-        hf = self.font(15)
-        while hf.size(heading)[0] > W - S(36) and len(heading) > 10:
-            heading = heading[:-2]
-        card.blit(hf.render(heading, True, ACCENT), (S(18), S(58)))
+        card.blit(self.font(15).render(self._shorten(heading, 15, False, W - S(36)), True, ACCENT),
+                  (S(18), S(58)))
         bar = pygame.Rect(S(18), S(84), W - S(36), max(4, S(8)))
         self._bar(card, bar, max(g.progress, 0.01), GOLD)
         for i in range(1, NUM_MILESTONES - 1):
@@ -1105,10 +1184,12 @@ class Overlay:
         right = r.right - S(12)
         lv = self.font(12, True).render(f"Lv {mon['level']}", True, GOLD)
         name_color = MUTED if fainted else TEXT
-        for size in (17, 15, 13):
-            name = self.font(size, True).render(species_name(mon["species"]), True, name_color)
-            if x + name.get_width() + S(6) <= right - lv.get_width():
-                break
+        sname = species_name(mon["species"])
+        # Level beside the name when both fit; otherwise it moves down to the
+        # type row so the name keeps its full width.
+        lv_on_name = self.font(14, True).size(sname)[0] <= right - lv.get_width() - S(6) - x
+        name = self._fit(sname, 17, True, right - x - (lv.get_width() + S(6) if lv_on_name else 0),
+                         name_color, min_size=12)
         hp = self.font(11).render(f"{mon['cur_hp']}/{mon['max_hp']}", True, MUTED)
         chip_h = self.font(11).get_height() + S(6)
         xp_h = max(2, S(4))
@@ -1116,7 +1197,10 @@ class Overlay:
         y0 = r.top + max(S(4), (r.height - block) // 2)
         card.blit(name, (x, y0))
         lv_x = right - lv.get_width()
-        card.blit(lv, (lv_x, y0 + (name.get_height() - lv.get_height()) // 2))
+        if lv_on_name:
+            card.blit(lv, (lv_x, y0 + (name.get_height() - lv.get_height()) // 2))
+        else:
+            lv_x = right + S(8)          # nothing on the name row to keep clear of
         status = status_label(mon["status"], fainted)
         status_w = self.font(11, True).size(status[0])[0] + S(20) if status else 0
         if status:
@@ -1134,9 +1218,14 @@ class Overlay:
             tn = TYPE_NAMES.get(t)
             if tn and tn not in types:
                 types.append(tn)
+        if not lv_on_name:
+            card.blit(lv, (right - lv.get_width(), chip_y + (chip_h - lv.get_height()) // 2))
+            right_chips = right - lv.get_width() - S(6)
+        else:
+            right_chips = right
         reserve = status_w + S(5) if status else 0  # keep room for the status chip
         for tn in types:
-            if cx + self.font(11).size(tn.upper())[0] + S(20) + reserve > right:
+            if cx + self.font(11).size(tn.upper())[0] + S(20) + reserve > right_chips:
                 break
             chip = self._chip(card, tn.upper(), cx, chip_y, TEXT,
                               _lerp(TYPE_COLORS[tn], (30, 30, 40), 0.25), size=11, bold=False)
@@ -1264,14 +1353,18 @@ class Overlay:
         money = read_bcd(mem, MONEY_0, 3)
         rows = [("Pokédex", f"{owned}/151"), ("Money", f"${money:,}")]
         if self.learning is not None:
-            rows.append(("Moves learned from", f"{self.learning['learned']:,}"))
+            rows.append(("Moves learned from|Learned from", f"{self.learning['learned']:,}"))
         else:
             rows.append(("Steps played", f"{self.env.total_steps:,}"))
         for i, (k, v) in enumerate(rows):
             ry = S(10) + i * S(22)
-            self._label(card, k, (S(16), ry + S(3)))
-            t = self.font(17, True).render(v, True, TEXT)
-            card.blit(t, (w - S(16) - t.get_width(), ry))
+            t = self._fit(v, 17, True, (w - S(32)) * 0.55, TEXT, min_size=13)
+            card.blit(t, (w - S(16) - t.get_width(), ry + (self.font(17, True).get_height() - t.get_height()) // 2))
+            room = w - S(32) - t.get_width() - S(10)
+            for k in k.split("|"):        # long label, then a shorter one
+                if self.font(12, True).size(k.upper())[0] <= room:
+                    break
+            self._label(card, k, (S(16), ry + S(3)), max_w=room)
         ctrl = pygame.Rect(S(16), S(80), w - S(32), h - S(90))
         if ctrl.height > S(50):
             self._controller(card, ctrl)
@@ -1285,24 +1378,50 @@ class Overlay:
         def col(btn):
             return ACCENT if on == btn else (70, 80, 115)
 
-        # D-pad
         a = S(13)
-        cx, cy = area.left + S(46), area.centery
+        lab_h = self.font(13, True).get_height()
+        stack_h = lab_h + S(6) + S(10)          # action label + Start pill
+        dpad_l = area.left + S(38) - a * 3 // 2
+        b_left = area.right - S(40) - S(34) - S(13)
+        # The label and Start sit between the D-pad and B when there is room,
+        # otherwise underneath them (narrow cards are tall enough for that).
+        side = (b_left - S(6)) - (dpad_l + a * 3 + S(6)) >= S(40)
+        below = not side and area.height >= 3 * a + S(16) + stack_h + S(10)
+        cy = area.centery - (stack_h + S(8)) // 2 if below else area.centery
+        if below:
+            # centre the D-pad + buttons group horizontally in the card
+            group = (area.right - S(40) + S(13)) - dpad_l
+            shift = (area.width - group) // 2 - (dpad_l - area.left)
+        else:
+            shift = 0
+
+        # D-pad
+        cx = area.left + S(38) + shift
         base = (20, 24, 40)
         pygame.draw.rect(card, base, (cx - a * 3 // 2 - 2, cy - a // 2 - 2, a * 3 + 4, a + 4), border_radius=S(4))
         pygame.draw.rect(card, base, (cx - a // 2 - 2, cy - a * 3 // 2 - 2, a + 4, a * 3 + 4), border_radius=S(4))
         for btn, (dx, dy) in {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}.items():
             pygame.draw.rect(card, col(btn), (cx + dx * a - a // 2, cy + dy * a - a // 2, a, a), border_radius=S(3))
         # A / B
-        bx, by = area.right - S(40), area.centery - S(6)
+        bx, by = area.right - S(40) + shift, cy - S(6)
         for btn, (ox, oy) in {"a": (0, 0), "b": (-S(34), S(12))}.items():
             self._circle(card, col(btn), (bx + ox, by + oy), S(13))
             t = self.font(12, True).render(btn.upper(), True, TEXT)
             card.blit(t, t.get_rect(center=(bx + ox, by + oy)))
-        # Start + current action label
-        sr = pygame.Rect(0, 0, S(40), S(10))
-        sr.center = (area.centerx + S(2), area.bottom - S(14))
-        pygame.draw.rect(card, col("start"), sr, border_radius=S(5))
+
+        # Current action label and the Start button
+        if side:
+            gl, gr = cx + a * 3 // 2 + S(6), bx - S(34) - S(13) - S(6)
+            top = area.centery - stack_h // 2
+        elif below:
+            gl, gr = area.left + S(10), area.right - S(10)
+            top = cy + a * 3 // 2 + S(12)
+        else:
+            return
+        gx = (gl + gr) // 2
         if on:
-            lab = self.font(13, True).render(ACTION_LABELS.get(on, on), True, ACCENT)
-            card.blit(lab, lab.get_rect(center=(area.centerx + S(2), area.centery - S(6))))
+            lab = self._fit(ACTION_LABELS.get(on, on), 13, True, gr - gl, ACCENT, min_size=10)
+            card.blit(lab, lab.get_rect(midtop=(gx, top)))
+        sr = pygame.Rect(0, 0, min(S(40), gr - gl), S(10))
+        sr.midtop = (gx, top + lab_h + S(6))
+        pygame.draw.rect(card, col("start"), sr, border_radius=S(5))
