@@ -63,6 +63,7 @@ FIRST_INDOOR_MAP = 0x25
 # the Route 22 Gate guard wants the Boulder Badge before Route 23, and the
 # League needs all eight.
 BADGE_GATES = {
+    0xC1: 0x01,      # Route 22 Gate (its guard turns you back without it)
     0x22: 0x01,      # Route 23
     0x6C: 0xFF,      # Victory Road 1F
     0x09: 0xFF,      # Indigo Plateau

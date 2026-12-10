@@ -53,6 +53,14 @@ print(f"dead-end areas    : {sorted(map_name(d) for d in nav.dead_ends)}")
 print(f"links from here   : { {map_name(k): v for k, v in nav.graph.links.get(m, {}).items()} }")
 print(f"visited areas     : {sorted(map_name(v) for v in nav.graph.visited)}")
 print(f"steps w/o new tile: {env.steps_since_new_tile}")
+print("routes from other areas to the target (no start square):")
+for other in sorted(nav.graph.visited):
+    gr = env.tile_map.grid(other)
+    seen = 0.0 if gr is None else float((gr != T.UNKNOWN).mean())
+    p, h = nav.graph.route(other, g.target_map_id, nav.town, env.tile_map, None,
+                           nav.abilities, {}, nav.badges)
+    print(f"   {map_name(other):28s} seen {seen:4.0%}  -> {[map_name(q) for q in p[1:]]}  hops={h}")
+    print(f"   {'':28s} links {[(map_name(k), v) for k, v in nav.graph.links.get(other, {}).items()]}")
 if nav.dist is not None:
     d = nav.dist
     print(f"distance field    : reachable squares={int((d >= 0).sum())}, here={d[y, x] if 0 <= y < d.shape[0] and 0 <= x < d.shape[1] else 'off'}")
