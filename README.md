@@ -118,21 +118,30 @@ so running in circles earns nothing. The dashboard shows the next area, e.g.
 "Heading for Viridian City (north)". The guide now also covers the parcel
 errand: Viridian Mart for Oak's Parcel, back to Oak's Lab, then north.
 
-**Autopilot on known ground.** Once an area is mapped, the bot doesn't
-re-learn how to cross it: when it is walking, on a visited area, and every
-square of the planned path to the next exit has been seen, the env walks
-that path itself (the dashboard shows AUTOPILOT). Unexplored ground,
-battles, menus, talking and the goal area itself are left to the AI. If a
-step keeps bumping into something (an NPC, an event), that square is
+**Autopilot: walking is planned from the map.** Whenever the bot is free
+to walk on an area whose links are known, the env walks for it, using the
+tile map it has built:
+
+* *Route:* toward the exit that leads to the guide's target, along the
+  shortest path on the tile map (dashboard: AUTOPILOT). Squares not seen
+  yet are assumed walkable; they come into view as it walks, and the path
+  is re-planned around anything that turns out to be a wall.
+* *Explore:* if no known exit leads toward the target, it walks to the
+  nearest edge of what it has seen (a seen square next to unseen ones),
+  leaning toward the target's direction on the Town Map
+  (dashboard: EXPLORING).
+
+Battles, menus, talking and the goal area itself are left to the AI. If a
+step keeps bumping into something (an NPC, a locked door), that square is
 treated as blocked for a while and the AI gets control back. The route
 planner only uses exits that can be walked to from where the bot entered
 an area (Route 2's north edge can't be reached from its south half; the way
-is through Viridian Forest). Cut trees and water are never part of a path
-unless a party Pokémon knows Cut / Surf and the badge that allows it
-outside battle has been earned. The autopilot leaves an area alone until at least half of
-it has been seen (or the bot has been through it 3 times), and every square
-seen for the first time pays a little (0.004, up to 0.04 a move), so new
-ground is worth looking around before heading on.
+is through Viridian Forest), and never guesses that an unvisited house,
+shop or gym leads anywhere unless it is the target (only gates, caves,
+Viridian Forest and the Underground Paths are walked through). Cut trees
+and water are never part of a path unless a party Pokémon knows Cut / Surf
+and the badge that allows it outside battle has been earned. Every square
+seen for the first time pays a little (0.004, up to 0.04 a move).
 
 **No walking into known walls.** If the AI picks a direction into a square
 the tile log already knows is a wall (or water / a cut tree it can't pass

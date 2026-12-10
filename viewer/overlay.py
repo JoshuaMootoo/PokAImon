@@ -876,8 +876,11 @@ class Overlay:
         if self.env.pyboy.memory[BATTLE_FLAG]:
             items.append(("BATTLE" if lvl >= 4 else "IN BATTLE", TEXT, RED))
         elif getattr(self.env, "autopilot_active", False):
-            # Walking a mapped route, not the policy's own moves
-            items.append(("AUTOPILOT", (10, 14, 26), GREEN))
+            # Walking a mapped route (or to unexplored ground), not the policy's own moves
+            if getattr(self.env, "autopilot_mode", None) == "explore":
+                items.append(("EXPLORING", (10, 14, 26), YELLOW))
+            else:
+                items.append(("AUTOPILOT", (10, 14, 26), GREEN))
         if self.muted:
             items.append(("MUTED" if lvl >= 4 else "MUTED (M)", TEXT, DIM))
         return items, spark

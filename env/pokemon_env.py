@@ -189,6 +189,7 @@ class PokemonBlueEnv(gymnasium.Env):
         self._bumped = False
         self.wall_swaps = 0
         self.autopilot_active = False
+        self.autopilot_mode = None        # "route" / "explore" while driving
         self.last_action = 0
         self._auto_fail = 0
         self._auto_cooldown = 0
@@ -322,6 +323,8 @@ class PokemonBlueEnv(gymnasium.Env):
             self._finish_walk()
         auto = self._autopilot_move()
         self.autopilot_active = auto is not None
+        if auto is None:
+            self.autopilot_mode = None
         self._bumped = False
         self._no_pp_pick = False
         if auto is not None:
@@ -920,11 +923,15 @@ class PokemonBlueEnv(gymnasium.Env):
     def _autopilot_check(self):
         """The planned move if the autopilot may take this step, else None.
 
-        It drives only when: walking (no battle, menu or text box), this map
-        has been visited and its links are known, there is a path to the exit
-        toward the guide's target, and every square on that path has been
-        seen.  Everything else (unexplored ground, battles, menus, talking)
-        is left to the policy."""
+        It walks whenever the player is free to walk (no battle, menu or
+        text box) on a map whose links are known:
+          * toward the exit on the way to the guide's target, along the
+            shortest path on the tile map (squares not seen yet are assumed
+            walkable and re-planned around as they come into view), or
+          * if no known exit leads that way, to the nearest edge of what has
+            been seen, leaning toward the target, to explore.
+        Battles, menus and talking are left to the policy."""
+        self.autopilot_mode = None
         if not self.autopilot:
             return None
         mem = self.pyboy.memory
@@ -932,20 +939,15 @@ class PokemonBlueEnv(gymnasium.Env):
         if is_in_battle(mem) or self.ui.state != U.FREE or self.ui.waiting:
             return None
         m = mem[MAP_ID]
-        if m not in nav.graph.visited or not nav.exits or nav.step_dir is None:
+        if m not in nav.graph.visited or self.tile_map.grid(m) is None:
             return None
-        # Leave a mostly unexplored area to the AI so it looks around first;
-        # the autopilot takes over once at least half of it has been seen or
-        # it has been through it a few times.
-        grid = self.tile_map.grid(m)
-        if grid is None:
-            return None
-        if nav.map_entries.get(m, 0) < 3 and (grid != T.UNKNOWN).mean() < 0.5:
-            return None
-        if nav.steps_to_exit > 0 and not nav.path_is_mapped(
-                mem[PLAYER_X], mem[PLAYER_Y], self.tile_map.grid(m)):
-            return None
-        return ACTIONS.index(nav.step_dir)
+        if nav.exits and nav.step_dir is not None:
+            self.autopilot_mode = "route"
+            return ACTIONS.index(nav.step_dir)
+        if nav.explore_dir is not None:
+            self.autopilot_mode = "explore"
+            return ACTIONS.index(nav.explore_dir)
+        return None
 
     def _autopilot_move(self):
         """Decide this step's autopilot move, handling bumps: if the planned

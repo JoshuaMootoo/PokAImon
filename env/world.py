@@ -58,6 +58,21 @@ W_IS_IN_BATTLE = 0xD057
 EXTERNAL_MAP_ENTRIES = (0x1C, 0x5313)   # 3 bytes per outdoor map: (y << 4 | x), name ptr
 INTERNAL_MAP_ENTRIES = (0x1C, 0x5382)   # 4 bytes: first map id of next group, (y << 4 | x), ptr
 FIRST_INDOOR_MAP = 0x25
+
+# Indoor maps you can walk *through* to somewhere else: gates, Viridian
+# Forest, caves, the Underground Paths, the Cerulean house with the back
+# door.  Any other building entered by a door only leads back out, so the
+# route planner never guesses that an unvisited one is on the way to
+# somewhere else (pret/pokered map_constants.asm).
+PASS_THROUGH_MAPS = frozenset({
+    0x2E, 0x2F, 0x31, 0x32, 0x33,                    # Diglett's (Rt 2), forest gates, Route 2 gate, forest
+    0x3B, 0x3C, 0x3D, 0x3E, 0x45,                    # Mt. Moon, Cerulean Trashed House
+    0x46, 0x47, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E,  # Saffron gates + Underground Path
+    0x4F, 0x50, 0x52, 0x54, 0x55, 0x56, 0x57,        # ... Rock Tunnel, Route 11/12 gates
+    0x6C, 0x77, 0x79, 0x9C, 0x9F, 0xA0, 0xA1, 0xA2,  # Victory Road, Underground, Safari gate, Seafoam
+    0xAE, 0xB8, 0xB9, 0xBA, 0xBB, 0xBE, 0xBF, 0xC0,  # Indigo lobby, Route 15/16/18 gates, Seafoam
+    0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xE8,              # Route 22 gate, Victory Road, Diglett's, Rock Tunnel
+})
 LAST_MAP_DEST = 0xFF                    # warp leads back to wLastMap
 
 DIRS = ("N", "S", "W", "E")
@@ -254,6 +269,10 @@ class WorldGraph:
                 par = prev.get(st)
                 if par is not None and any(e[0] == "warp" for e in
                                            self.links.get(par[0], {}).get(m, [])):
+                    if m >= FIRST_INDOOR_MAP and m not in PASS_THROUGH_MAPS:
+                        # An ordinary building (house, Mart, gym...) that is
+                        # not the target: it can only lead back out.
+                        continue
                     h = min(h, town.distance(par[0], target)) + 1
                 est = g + h + 0.5
                 if est < end_cost:
@@ -613,6 +632,14 @@ class Navigator:
         self.pockets = None               # dead-end sections of this map (bool grid)
         self._pocket_step, self._pocket_version = -1000, -1
         self._plan_step = -1000
+        # Exploring: when no known exit leads toward the target, walk to the
+        # edge of what has been seen (a "frontier" square next to unseen ones).
+        self.explore_goal = None          # (x, y) on the current map
+        self.explore_dir = None           # next step toward it
+        self._explore_dist = None
+        self._explore_key = None
+        self._explore_pick_step = -1000
+        self._explore_bfs_step = -1000
 
     def next_map(self):
         return self.path[1] if len(self.path) > 1 else None
@@ -673,6 +700,98 @@ class Navigator:
         self.step_dir = first_step(self.dist, x, y) if self.dist is not None else None
         if self.steps_to_exit == 0 and grid is not None:
             self.step_dir = self._exit_dir(x, y, grid.shape)
+        if self.step_dir is None and grid is not None and T.overworld_settled(mem):
+            self._update_explore(m, x, y, grid, blocked, grid_version, new_map)
+        else:
+            self.explore_goal = self.explore_dir = None
+
+    # -- exploring ------------------------------------------------------
+
+    def frontier(self, grid, blocked=()) -> np.ndarray:
+        """Bool grid: seen, walkable squares next to an unseen one."""
+        walls = blocked_classes(self.abilities)
+        unk = grid == T.UNKNOWN
+        ok = ~unk & ~np.isin(grid, list(walls))
+        near = np.zeros_like(unk)
+        near[1:, :] |= unk[:-1, :]
+        near[:-1, :] |= unk[1:, :]
+        near[:, 1:] |= unk[:, :-1]
+        near[:, :-1] |= unk[:, 1:]
+        f = ok & near
+        for bx, by in blocked:
+            if 0 <= by < f.shape[0] and 0 <= bx < f.shape[1]:
+                f[by, bx] = False
+        return f
+
+    def _update_explore(self, m, x, y, grid, blocked, grid_version, new_map) -> None:
+        """Pick (and keep) a frontier square to walk to and the step toward it.
+
+        The goal is the nearest frontier square by walking distance over seen
+        ground, nudged toward the guide's target on the Town Map, and is kept
+        until it stops being a frontier (its unseen neighbours came into view),
+        is reached, or turns out unreachable."""
+        g = self.explore_goal
+        keep = (not new_map and g is not None and self._explore_key == m
+                and 0 <= g[1] < grid.shape[0] and 0 <= g[0] < grid.shape[1]
+                and g != (x, y) and self._steps - self._explore_pick_step < 96)
+        if keep:
+            gx, gy = g
+            keep = bool(self.frontier(grid[max(0, gy - 1):gy + 2, max(0, gx - 1):gx + 2])
+                        [gy - max(0, gy - 1), gx - max(0, gx - 1)]) and (gx, gy) not in blocked
+        if not keep:
+            g = self._pick_frontier(m, x, y, grid, blocked)
+            self.explore_goal, self._explore_key = g, m
+            self._explore_pick_step = self._steps
+            self._explore_dist = None
+            if g is None:
+                self.explore_dir = None
+                return
+        stale = grid_version != self._grid_version and self._steps - self._explore_bfs_step >= 8
+        d = self._explore_dist
+        if d is None or d.shape != grid.shape or stale or d[y, x] < 0:
+            d = distance_field(grid, [("warp",) + tuple(self.explore_goal)], blocked, self.abilities)
+            self._explore_dist = d
+            self._explore_bfs_step = self._steps
+        self.explore_dir = first_step(d, x, y)
+        if self.explore_dir is None:          # can't get there after all
+            self.explore_goal = None
+
+    def _pick_frontier(self, m, x, y, grid, blocked):
+        f = self.frontier(grid, blocked)
+        if not f.any():
+            return None
+        h, w = grid.shape
+        walls = blocked_classes(self.abilities)
+        # Walking distance from the player over seen squares only.
+        dist = np.full((h, w), -1, dtype=np.int32)
+        if not (0 <= x < w and 0 <= y < h):
+            return None
+        dist[y, x] = 0
+        q = deque([(x, y)])
+        known = grid != T.UNKNOWN
+        while q:
+            cx, cy = q.popleft()
+            for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < w and 0 <= ny < h and dist[ny, nx] < 0 and known[ny, nx] \
+                        and _can_step(grid, cx, cy, nx, ny, walls, blocked):
+                    dist[ny, nx] = dist[cy, cx] + 1
+                    q.append((nx, ny))
+        cand = f & (dist > 0)
+        if self.pockets is not None and self.pockets.shape == cand.shape:
+            cand &= ~self.pockets          # dead-end corners aren't worth a look
+        if not cand.any():
+            return None
+        ys, xs = np.nonzero(cand)
+        score = dist[ys, xs].astype(np.float32)
+        # Lean toward where the target is on the Town Map.
+        (ax, ay), (bx, by) = self.town.get(m), self.town.get(self.target)
+        vx, vy = bx - ax, by - ay
+        norm = (vx * vx + vy * vy) ** 0.5
+        if norm > 0:
+            score -= 0.5 * ((xs - x) * vx + (ys - y) * vy) / norm
+        i = int(np.argmin(score))
+        return int(xs[i]), int(ys[i])
 
     def _blocked_here(self, m) -> set:
         b = self.blocked.get(m)
