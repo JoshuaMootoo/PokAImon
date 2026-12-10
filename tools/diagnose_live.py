@@ -20,7 +20,9 @@ from env.maps import map_name
 from env.memory import MAP_ID, PLAYER_X, PLAYER_Y
 from env.pokemon_env import ACTIONS
 
-save_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.join("saves", "live")
+args = [a for a in sys.argv[1:] if not a.startswith("--map=")]
+show_maps = [int(a[6:], 0) for a in sys.argv[1:] if a.startswith("--map=")]
+save_dir = args[0] if args else os.path.join("saves", "live")
 env = PokemonBlueEnv(rom_path="pokemon_blue.gb", init_state_path="init.state", max_steps=None,
                      frame_skip=24, live=False, sound=False, continue_on_reset=True,
                      stuck_reset_tiles=0)
@@ -72,4 +74,22 @@ if grid is not None:
                       for xx in range(grid.shape[1]))
         if row.strip():
             print("   " + row)
+from env.world import reachable, _reaches
+for sm in show_maps:
+    gr = env.tile_map.grid(sm)
+    print(f"\n== {map_name(sm)} (id {sm}) tiles: .=unseen 1 floor 2 wall 3 grass 4 water 5 ledge 6 warp 7 sign 8 tree")
+    if gr is None:
+        print("   (no tiles logged)")
+        continue
+    links = nav.graph.links.get(sm, {})
+    for yy in range(gr.shape[0]):
+        print("   " + "".join("." if v == T.UNKNOWN else str(int(v)) for v in gr[yy]))
+    for frm, exits in links.items():
+        start = set()
+        from env.world import _exit_squares
+        for e in exits:
+            start.update(_exit_squares(gr, e))
+        seen = reachable(gr, start, nav.abilities, set())
+        ok = {map_name(to): any(_reaches(seen, gr, e) for e in ex) for to, ex in links.items() if to != frm}
+        print(f"   entering from {map_name(frm)} at {exits}: can reach {ok}")
 env.close()
