@@ -704,6 +704,7 @@ class Navigator:
         self._talk_steps = {}             # map -> steps spent trying to talk there
         self.heal = False                 # heading to a Pokemon Center to heal
         self._visit_steps = {}            # building -> steps spent trying to get in
+        self._visit_skip = {}             # map -> step until which its doors aren't tried
         self._explore_idle = {}           # map -> (grid version, steps exploring without news)
         self._npcs_here = set()
         self._talked_visit = set()        # who was talked to on this visit (target map)
@@ -763,7 +764,8 @@ class Navigator:
         blocked = self._blocked_here(m)
         route_exits = self.exits
         self.mode, self.visit_map = ("heal" if heal else "route"), None
-        if not heal and grid is not None and T.overworld_settled(mem):
+        if (not heal and grid is not None and T.overworld_settled(mem)
+                and self._visit_skip.get(m, -1) <= self._steps):
             doors = self._unvisited_doors(m)
             if doors:
                 self.exits = [e for _nb, e in doors]
@@ -790,9 +792,20 @@ class Navigator:
         if self.steps_to_exit == 0 and grid is not None:
             self.step_dir = self._exit_dir(x, y, grid.shape)
         if self.mode == "visit" and self.step_dir is None:
-            # Can't get to those doors from here: carry on with the route.
+            # Can't get to those doors from here: carry on with the route
+            # (and plan its path now, not on the next step, where the same
+            # unreachable doors would win again).
             self.mode, self.visit_map, self.exits = "route", None, route_exits
-            self._dist_key = None
+            self._visit_skip[m] = self._steps + 32      # look again in a while
+            if grid is not None and route_exits:
+                self.dist = distance_field(grid, route_exits, blocked, self.abilities)
+                self._dist_key = (m, tuple(route_exits), tuple(sorted(blocked)), self.abilities)
+            else:
+                self.dist, self._dist_key = None, None
+            self.steps_to_exit = self.distance_at(x, y)
+            self.step_dir = first_step(self.dist, x, y) if self.dist is not None else None
+            if self.steps_to_exit == 0 and grid is not None:
+                self.step_dir = self._exit_dir(x, y, grid.shape)
         if self.mode == "visit" and self.steps_to_exit > 0 and self.dist is not None:
             self.visit_map = self._door_owner(m, x, y)
         if self.mode == "visit" and self.visit_map is not None:
