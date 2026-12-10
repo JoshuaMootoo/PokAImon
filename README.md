@@ -134,6 +134,12 @@ it has been seen (or the bot has been through it 3 times), and every square
 seen for the first time pays a little (0.004, up to 0.04 a move), so new
 ground is worth looking around before heading on.
 
+**No walking into known walls.** If the AI picks a direction into a square
+the tile log already knows is a wall (or water / a cut tree it can't pass
+yet), the env presses a direction that can move instead (the route's next
+step if possible) and charges 0.003, so the policy learns not to pick it.
+Signs and NPCs are left alone.
+
 **Rewards that caused loops (fixed).** The entropy bonus was 0.15, which kept
 the policy almost random (entropy 1.89 of a possible 1.95 after 30M steps);
 it is now 0.02. Standing on a familiar square no longer pays (exploration

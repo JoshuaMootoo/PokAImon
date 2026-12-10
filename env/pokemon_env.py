@@ -144,6 +144,7 @@ class PokemonBlueEnv(gymnasium.Env):
         autopilot: bool = True,
         reveal_reward: float = 0.004,
         reveal_reward_cap: float = 0.04,
+        wall_bump_penalty: float = 0.003,
     ):
         super().__init__()
 
@@ -177,6 +178,11 @@ class PokemonBlueEnv(gymnasium.Env):
         self.reveal_reward = reveal_reward
         self.reveal_reward_cap = reveal_reward_cap
         self._revealed = 0
+        # Walking into a square already known to be a wall is swapped for a
+        # useful move and costs a little (see _avoid_known_wall).
+        self.wall_bump_penalty = wall_bump_penalty
+        self._bumped = False
+        self.wall_swaps = 0
         self.autopilot_active = False
         self.last_action = 0
         self._auto_fail = 0
@@ -311,8 +317,11 @@ class PokemonBlueEnv(gymnasium.Env):
             self._finish_walk()
         auto = self._autopilot_move()
         self.autopilot_active = auto is not None
+        self._bumped = False
         if auto is not None:
             action = auto
+        else:
+            action = self._avoid_known_wall(int(action))
         self.last_action = int(action)
         self._press_action(action)
         if self.autopilot_active:
@@ -680,6 +689,10 @@ class PokemonBlueEnv(gymnasium.Env):
         elif self.steps_since_new_tile > 150:
             reward -= 0.003
 
+        # --- Picked a direction into a known wall (swapped in step()) ---
+        if self._bumped:
+            reward -= self.wall_bump_penalty
+
         # --- Seeing new ground ---
         if self._revealed:
             reward += min(self._revealed * self.reveal_reward, self.reveal_reward_cap)
@@ -821,6 +834,44 @@ class PokemonBlueEnv(gymnasium.Env):
         self._tick(1, render=True)
         self._update_tiles()
         self.nav.update(mem, self.tile_map, self.guide.target_map_id, self.tile_map.version)
+
+    def _avoid_known_wall(self, action: int) -> int:
+        """If the policy walks into a square the tile log already knows is a
+        wall (or water / a cut tree it can't get past yet), press a direction
+        that can move instead: the route's next step if that is one, else a
+        random open direction.  The policy's own choice is still what PPO
+        learns from, and _compute_reward charges wall_bump_penalty for it,
+        so it learns not to pick walls.  Signs are left alone (you face them
+        to read them), as are NPCs (they move)."""
+        name = ACTIONS[action]
+        if name not in Wd.STEP:
+            return action
+        mem = self.pyboy.memory
+        if is_in_battle(mem) or self.ui.state != U.FREE:
+            return action
+        grid = self.tile_map.grid(mem[MAP_ID])
+        if grid is None:
+            return action
+        walls = Wd.blocked_classes(self.nav.abilities) - {T.SIGN}
+        x, y = mem[PLAYER_X], mem[PLAYER_Y]
+        h, w = grid.shape
+
+        def is_wall(d):
+            dx, dy = Wd.STEP[d]
+            nx, ny = x + dx, y + dy
+            return 0 <= nx < w and 0 <= ny < h and grid[ny, nx] in walls
+
+        if not is_wall(name):
+            return action
+        self._bumped = True
+        self.wall_swaps += 1
+        step = self.nav.step_dir
+        if step in Wd.STEP and not is_wall(step):
+            return ACTIONS.index(step)
+        open_dirs = [d for d in Wd.STEP if not is_wall(d)]
+        if not open_dirs:
+            return action
+        return ACTIONS.index(open_dirs[self.np_random.integers(len(open_dirs))])
 
     def autopilot_ready(self) -> bool:
         """Would the next step be walked by the autopilot?"""
