@@ -59,6 +59,15 @@ EXTERNAL_MAP_ENTRIES = (0x1C, 0x5313)   # 3 bytes per outdoor map: (y << 4 | x),
 INTERNAL_MAP_ENTRIES = (0x1C, 0x5382)   # 4 bytes: first map id of next group, (y << 4 | x), ptr
 FIRST_INDOOR_MAP = 0x25
 
+# Areas the game won't let you into without badges (badge bitmask needed):
+# the Route 22 Gate guard wants the Boulder Badge before Route 23, and the
+# League needs all eight.
+BADGE_GATES = {
+    0x22: 0x01,      # Route 23
+    0x6C: 0xFF,      # Victory Road 1F
+    0x09: 0xFF,      # Indigo Plateau
+}
+
 # Indoor maps you can walk *through* to somewhere else: gates, Viridian
 # Forest, caves, the Underground Paths, the Cerulean house with the back
 # door.  Any other building entered by a door only leads back out, so the
@@ -188,7 +197,7 @@ class WorldGraph:
         return out
 
     def route(self, start: int, target: int, town: TownMap, tile_map=None,
-              start_pos=None, abilities=frozenset(), blocked=None):
+              start_pos=None, abilities=frozenset(), blocked=None, badges=0xFF):
         """Shortest known chain of maps from start toward target.
 
         Returns (path, hops) where path is [start, next, ..., end] and hops
@@ -279,6 +288,9 @@ class WorldGraph:
                     end, end_cost = st, est
                 continue
             for nb in exits_from(m, arrival):
+                need = BADGE_GATES.get(nb, 0)
+                if badges & need != need:
+                    continue                  # the game won't let you in yet
                 nst = (nb, arrival_in(nb, m))
                 ng = g + 1
                 if ng < best.get(nst, 1e9):
@@ -628,6 +640,7 @@ class Navigator:
         # cutscene trigger, a mislabelled tile): map -> {(x, y): expiry step}.
         self.blocked: dict[int, dict] = {}
         self.abilities = frozenset()      # 'cut' / 'surf' when usable
+        self.badges = 0
         self.dead_ends = set()            # explored areas that lead nowhere new
         self.pockets = None               # dead-end sections of this map (bool grid)
         self._pocket_step, self._pocket_version = -1000, -1
@@ -667,6 +680,8 @@ class Navigator:
             abil = field_moves(mem)
             if abil != self.abilities:
                 self.abilities, changed = abil, True
+            if mem[W_OBTAINED_BADGES] != self.badges:
+                self.badges, changed = mem[W_OBTAINED_BADGES], True
         x, y = mem[W_X_COORD], mem[W_Y_COORD]
         replan = self._steps - self._plan_step >= 64     # the tile log has grown
         if new_map or changed or replan or target != self.target or not self.path:
@@ -675,7 +690,7 @@ class Navigator:
             blocked = {mm: set(self._blocked_here(mm)) for mm in self.blocked}
             self.path, self.hops = self.graph.route(
                 m, target, self.town, tile_map, (x, y) if self._settled_steps >= 4 else None,
-                self.abilities, blocked)
+                self.abilities, blocked, self.badges)
             self.dead_ends = self.graph.dead_ends(tile_map, keep=set(self.path) | {target})
             nxt = self.next_map()
             self.exits = list(self.graph.links.get(m, {}).get(nxt, [])) if nxt is not None else []
