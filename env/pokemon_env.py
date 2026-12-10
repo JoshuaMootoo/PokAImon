@@ -216,6 +216,16 @@ class PokemonBlueEnv(gymnasium.Env):
         # plays the audio and paces frames itself via frame_callback.
         self.pyboy = PyBoy(rom_path, window="null", sound_emulated=sound)
         self.pyboy.set_emulation_speed(0)
+        # Evolution: the game cancels it if B is held during the animation
+        # (EvolveMon, pret/pokered engine/movie/evolution.asm, bank 0x1E).
+        # Hooks flag when it starts and ends so step() never presses B then.
+        self.evolving = False
+        self.healing = False              # heading to a Pokemon Center
+        self._heal_key, self._heal_center = None, None
+        self._evo_b_blocked = False
+        self.pyboy.hook_register(0x1E, 0x7DE9, self._evo_hook, True)    # EvolveMon
+        self.pyboy.hook_register(0x1E, 0x7E81, self._evo_hook, False)   # .done
+        self.pyboy.hook_register(0x1E, 0x7EA9, self._evo_hook, False)   # .evolutionCancelled
 
         # Spaces
         # memory_features is 17 elements:
@@ -329,11 +339,17 @@ class PokemonBlueEnv(gymnasium.Env):
             self.autopilot_mode = None
         self._bumped = False
         self._no_pp_pick = False
+        self._move_pick = None
+        self._evo_b_blocked = False
+        if self.evolving and ACTIONS[int(action)] == "b":
+            action = ACTIONS.index("a")       # never cancel an evolution
+            self._evo_b_blocked = True
         if auto is not None:
             action = auto
         else:
             action = self._avoid_known_wall(int(action))
             action = self._avoid_empty_move(int(action))
+            self._move_pick = self._picked_move(int(action))
         self.last_action = int(action)
         self._press_action(action)
         if self.autopilot_active:
@@ -546,7 +562,8 @@ class PokemonBlueEnv(gymnasium.Env):
         self._update_tiles()
         self._update_ui()
         mem = self.pyboy.memory
-        self.nav.update(mem, self.tile_map, self.guide.target_map_id, self.tile_map.version)
+        self.nav.update(mem, self.tile_map, self._nav_target(mem), self.tile_map.version,
+                        heal=self.healing)
         battle_vec, self.moves = B.obs_vector(mem, self.move_data,
                                               self.ui.state == U.BATTLE_MOVES)
         obs = {
@@ -720,6 +737,16 @@ class PokemonBlueEnv(gymnasium.Env):
         if self._no_pp_pick:
             reward -= 3 * self.wall_bump_penalty
 
+        if self._evo_b_blocked:
+            reward -= 0.02          # tried to cancel an evolution
+        # --- Type matchups: which move it chose against this foe ---
+        # Super effective +0.05, not very effective -0.02, no effect -0.05;
+        # a status move (no damage) is neutral.  Only when a damaging move
+        # with PP and a better matchup was available does a weak pick cost.
+        if self._move_pick is not None:
+            reward += self._matchup_reward(self._move_pick)
+            self._move_pick = None
+
         # --- Seeing new ground ---
         if self._revealed:
             reward += min(self._revealed * self.reveal_reward, self.reveal_reward_cap)
@@ -860,7 +887,8 @@ class PokemonBlueEnv(gymnasium.Env):
             n += 1
         self._tick(1, render=True)
         self._update_tiles()
-        self.nav.update(mem, self.tile_map, self.guide.target_map_id, self.tile_map.version)
+        self.nav.update(mem, self.tile_map, self._nav_target(mem), self.tile_map.version,
+                        heal=self.healing)
 
     def _avoid_known_wall(self, action: int) -> int:
         """If the policy walks into a square the tile log already knows is a
@@ -931,6 +959,62 @@ class PokemonBlueEnv(gymnasium.Env):
         target = min(with_pp, key=lambda i: abs(i - c))
         return ACTIONS.index("down" if target > c else "up")
 
+    def _nav_target(self, mem) -> int:
+        """Where the navigator heads: the guide's target, or the nearest known
+        Pokemon Center while the team is hurt (below 35% HP in total, until
+        healed back to 95%)."""
+        if is_in_battle(mem):
+            return self.nav.target
+        frac = read_party_hp_fraction(mem) if mem[PARTY_COUNT] else 1.0
+        if self.healing and frac >= 0.95:
+            self.healing = False
+        elif not self.healing and frac < 0.35:
+            self.healing = True
+        if self.healing:
+            centers = [m for m, sv in self.nav.graph.services().items() if sv == "heal"]
+            if centers:
+                here = mem[MAP_ID]
+                if here in centers:
+                    return here
+                key = (here, tuple(sorted(centers)))
+                if self._heal_key != key:
+                    best = min(centers, key=lambda c: self.nav.graph.route(
+                        here, c, self.nav.town, self.tile_map, None, self.nav.abilities,
+                        {}, self.nav.badges)[1])
+                    self._heal_key, self._heal_center = key, best
+                return self._heal_center
+            self.healing = False
+        return self.guide.target_map_id
+
+    def _evo_hook(self, on):
+        self.evolving = on
+
+    def _picked_move(self, action: int):
+        """The move chosen if this press of A uses one from the move list."""
+        if ACTIONS[action] != "a" or self.ui.state != U.BATTLE_MOVES:
+            return None
+        c = self.ui.cursor
+        moves = self.moves
+        if 0 <= c < len(moves) and moves[c] and moves[c]["pp"] > 0:
+            return moves[c]
+        return None
+
+    @staticmethod
+    def _matchup_reward_for(mv, moves) -> float:
+        if not mv["damaging"]:
+            return 0.0
+        eff = mv["effectiveness"]
+        best = max((m["effectiveness"] for m in moves
+                    if m and m["damaging"] and m["pp"] > 0), default=eff)
+        if eff > 1.0:
+            return 0.05
+        if eff < best:
+            return -0.05 if eff == 0.0 else -0.02
+        return 0.0
+
+    def _matchup_reward(self, mv) -> float:
+        return self._matchup_reward_for(mv, self.moves)
+
     def autopilot_ready(self) -> bool:
         """Would the next step be walked by the autopilot?"""
         return self._auto_cooldown == 0 and self._autopilot_check() is not None
@@ -956,8 +1040,11 @@ class PokemonBlueEnv(gymnasium.Env):
         m = mem[MAP_ID]
         if m not in nav.graph.visited or self.tile_map.grid(m) is None:
             return None
+        if nav.talk_action is not None:
+            self.autopilot_mode = nav.mode            # talk / heal
+            return ACTIONS.index(nav.talk_action)
         if nav.exits and nav.step_dir is not None:
-            self.autopilot_mode = "route"
+            self.autopilot_mode = nav.mode            # route / visit / heal
             return ACTIONS.index(nav.step_dir)
         if nav.explore_dir is not None:
             self.autopilot_mode = "explore"
@@ -974,7 +1061,9 @@ class PokemonBlueEnv(gymnasium.Env):
             return None
         mem = self.pyboy.memory
         pos = (mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y])
-        if self.autopilot_active and pos == self._auto_last_pos and self.ui.state == U.FREE:
+        talking = self.nav.talk_action is not None    # turning / pressing A doesn't move
+        if self.autopilot_active and pos == self._auto_last_pos and self.ui.state == U.FREE \
+                and not talking:
             self._auto_fail += 1
         else:
             self._auto_fail = 0

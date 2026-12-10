@@ -138,6 +138,24 @@ def area_kind(map_id: int, tileset: int) -> int:
     return BUILDING
 
 
+# What a building is for, learned from its tileset once visited.
+SERVICE_NAMES = {"heal": "heals your team", "shop": "sells items", "gym": "Gym Leader"}
+
+
+def service_of(tileset) -> str | None:
+    if tileset == T.POKECENTER:
+        return "heal"
+    if tileset == T.MART:
+        return "shop"
+    if tileset in (T.GYM, T.DOJO):
+        return "gym"
+    return None
+
+
+W_PLAYER_FACING = 0xC109   # 0 down, 4 up, 8 left, 0x0C right
+FACING = {0x00: "down", 0x04: "up", 0x08: "left", 0x0C: "right"}
+
+
 # ---------------------------------------------------------------------------
 # World graph
 # ---------------------------------------------------------------------------
@@ -154,6 +172,7 @@ class WorldGraph:
     def __init__(self):
         self.links: dict[int, dict[int, list]] = {}
         self.visited: set[int] = set()
+        self.talked: dict[int, set] = {}      # map -> NPC sprite indices talked to
         self.tilesets: dict[int, int] = {}
         self._reach_cache = {}
 
@@ -190,6 +209,15 @@ class WorldGraph:
         self.links[m] = links
         self.visited.add(m)
         return True
+
+    def services(self) -> dict:
+        """{map: 'heal'/'shop'/'gym'} for visited buildings."""
+        out = {}
+        for m in self.visited:
+            sv = service_of(self.tilesets.get(m))
+            if sv:
+                out[m] = sv
+        return out
 
     def known_maps(self) -> set:
         out = set(self.visited)
@@ -325,6 +353,8 @@ class WorldGraph:
                 "name": map_name(m) if map_name else str(m),
                 "visited": m in self.visited,
                 "tileset": self.tilesets.get(m),
+                "service": service_of(self.tilesets.get(m)),
+                "talked": sorted(self.talked.get(m, ())),
                 "links": [{"to": int(nb), "name": map_name(nb) if map_name else str(nb),
                            "exits": [list(e) for e in exits]}
                           for nb, exits in sorted(self.links[m].items())],
@@ -342,6 +372,8 @@ class WorldGraph:
                 g.visited.add(mid)
             if m.get("tileset") is not None:
                 g.tilesets[mid] = int(m["tileset"])
+            if m.get("talked"):
+                g.talked[mid] = set(int(i) for i in m["talked"])
         return g
 
     def dead_ends(self, tile_map, keep=(), explored: float = 0.6) -> set:
@@ -663,12 +695,28 @@ class Navigator:
         self._explore_key = None
         self._explore_pick_step = -1000
         self._explore_bfs_step = -1000
+        # Buildings: visit every door on the way, talk to everyone inside.
+        self.mode = "route"               # route / visit / talk / heal
+        self.visit_map = None             # building being walked to
+        self.locked = {}                  # building -> step until which its door counts as locked
+        self.talk_action = None           # 'a' or a direction while talking to someone
+        self.talk_target = None           # (sprite index, x, y)
+        self._talk_steps = {}             # map -> steps spent trying to talk there
+        self.heal = False                 # heading to a Pokemon Center to heal
+        self._visit_steps = {}            # building -> steps spent trying to get in
+        self._explore_idle = {}           # map -> (grid version, steps exploring without news)
+        self._npcs_here = set()
+        self._talked_visit = set()        # who was talked to on this visit (target map)
 
     def next_map(self):
         return self.path[1] if len(self.path) > 1 else None
 
-    def update(self, mem, tile_map: "T.TileMap", target: int, grid_version: int) -> None:
-        """Refresh the route and path for the current position."""
+    def update(self, mem, tile_map: "T.TileMap", target: int, grid_version: int,
+               heal: bool = False) -> None:
+        """Refresh the route and path for the current position.
+
+        heal: the team needs healing and target is a Pokemon Center."""
+        self.heal = heal
         if mem[W_IS_IN_BATTLE]:
             return
         m = mem[W_CUR_MAP]
@@ -676,6 +724,8 @@ class Navigator:
         if new_map:
             self.map_entries[m] = self.map_entries.get(m, 0) + 1
             self._settled_steps = 0
+            self._talked_visit = set()
+            self._talk_steps[m] = 0 if m == target else self._talk_steps.get(m, 0)
         self._steps += 1
         # The map id changes a moment before the new map's header (warps,
         # connections) is loaded, so only read the header once the player
@@ -707,6 +757,13 @@ class Navigator:
             self._dist_key = None
         grid = tile_map.grid(m)
         blocked = self._blocked_here(m)
+        route_exits = self.exits
+        self.mode, self.visit_map = ("heal" if heal else "route"), None
+        if not heal and grid is not None and T.overworld_settled(mem):
+            doors = self._unvisited_doors(m)
+            if doors:
+                self.exits = [e for _nb, e in doors]
+                self.mode, self.visit_map = "visit", doors[0][0]
         key = (m, tuple(self.exits), tuple(sorted(blocked)), self.abilities)
         stale = grid_version != self._grid_version and self._steps - self._bfs_step >= 8
         if grid is not None and self.exits and (key != self._dist_key or stale
@@ -725,10 +782,135 @@ class Navigator:
         self.step_dir = first_step(self.dist, x, y) if self.dist is not None else None
         if self.steps_to_exit == 0 and grid is not None:
             self.step_dir = self._exit_dir(x, y, grid.shape)
+        if self.mode == "visit" and self.step_dir is None:
+            # Can't get to those doors from here: carry on with the route.
+            self.mode, self.visit_map, self.exits = "route", None, route_exits
+            self._dist_key = None
+        if self.mode == "visit" and self.steps_to_exit > 0 and self.dist is not None:
+            self.visit_map = self._door_owner(m, x, y)
+        if self.mode == "visit" and self.visit_map is not None:
+            # A door that won't open ("The Gym's doors are locked") shows a
+            # text box instead of bumping: give up on it after a while.
+            n = self._visit_steps.get(self.visit_map, 0) + 1
+            self._visit_steps[self.visit_map] = n
+            if n > 120:
+                self.locked[self.visit_map] = self._steps + 5000
+                self._visit_steps[self.visit_map] = 0
+                self._plan_step = -1000
+        # Inside a building: talk to everyone once (heal at the nurse when
+        # that is why it came).
+        self.talk_action, self.talk_target = None, None
+        if grid is not None and T.overworld_settled(mem) and self._is_building(m, mem):
+            self._plan_talk(mem, m, x, y, grid, blocked)
+            if self.talk_action is not None:
+                self.mode = "heal" if heal else "talk"
+                self.step_dir = None
         if self.step_dir is None and grid is not None and T.overworld_settled(mem):
-            self._update_explore(m, x, y, grid, blocked, grid_version, new_map)
+            idle = self._explore_idle.get(m, (grid_version, 0))
+            idle = (grid_version, idle[1] + 1) if idle[0] == grid_version else (grid_version, 0)
+            self._explore_idle[m] = idle
+            if idle[1] < 60:          # 60 steps of exploring without seeing anything new: stop
+                self._npcs_here = {(nx, ny) for _i, nx, ny in T.npc_sprites(mem)}
+                self._update_explore(m, x, y, grid, blocked, grid_version, new_map)
+            else:
+                self.explore_goal = self.explore_dir = None
         else:
             self.explore_goal = self.explore_dir = None
+
+    # -- buildings ------------------------------------------------------
+
+    def _is_building(self, m, mem) -> bool:
+        return (m >= FIRST_INDOOR_MAP and m not in PASS_THROUGH_MAPS
+                and area_kind(m, mem[W_CUR_MAP_TILESET]) in (BUILDING, GYM))
+
+    def _unvisited_doors(self, m):
+        """[(building, warp exit)] for doors here into buildings not yet
+        visited (not gates or caves, not locked), nearest first is decided
+        by the distance field."""
+        out = []
+        for nb, exits in self.graph.links.get(m, {}).items():
+            if nb in self.graph.visited or nb < FIRST_INDOOR_MAP or nb in PASS_THROUGH_MAPS:
+                continue
+            if self.locked.get(nb, -1) > self._steps:
+                continue
+            need = BADGE_GATES.get(nb, 0)
+            if self.badges & need != need:
+                continue
+            out.extend((nb, e) for e in exits if e[0] == "warp")
+        return out
+
+    def _door_owner(self, m, x, y):
+        """Which building the walk from (x, y) ends at."""
+        d = self.dist
+        for _ in range(300):
+            if d is None or not (0 <= y < d.shape[0] and 0 <= x < d.shape[1]) or d[y, x] <= 0:
+                break
+            step = first_step(d, x, y)
+            if step is None:
+                break
+            x, y = x + STEP[step][0], y + STEP[step][1]
+        for nb, exits in self.graph.links.get(m, {}).items():
+            if ("warp", x, y) in [tuple(e) for e in exits]:
+                return nb
+        return self.visit_map
+
+    def _plan_talk(self, mem, m, x, y, grid, blocked) -> None:
+        """Walk next to someone not talked to yet (or the nurse, to heal),
+        face them and press A.  Counters count: you can talk across one."""
+        npcs = T.npc_sprites(mem)
+        if not npcs:
+            return
+        done = self.graph.talked.setdefault(m, set())
+        if self.heal:
+            if service_of(mem[W_CUR_MAP_TILESET]) != "heal":
+                return                          # not here: head for the Center
+            # The nurse stands at the top, behind the counter.
+            todo = [min(npcs, key=lambda n: n[2])]
+        else:
+            if self._talk_steps.get(m, 0) > 200:
+                return                          # tried long enough here
+            if m == self.target:
+                # Something to do here (Oak's Lab with the parcel...): talk
+                # to everyone again on every visit.
+                done = self._talked_visit
+            todo = [n for n in npcs if n[0] not in done]
+        if not todo:
+            return
+        self._talk_steps[m] = self._talk_steps.get(m, 0) + 1
+        h, w = grid.shape
+        walls = blocked_classes(self.abilities)
+        occupied = {(nx, ny) for _i, nx, ny in npcs}
+        spots = {}                              # standing square -> (npc, facing dir)
+        for n in todo:
+            _i, nx, ny = n
+            for name, (dx, dy) in STEP.items():
+                for reach in (1, 2):
+                    sx, sy = nx - dx * reach, ny - dy * reach
+                    if not (0 <= sx < w and 0 <= sy < h) or (sx, sy) in occupied:
+                        continue
+                    if grid[sy, sx] in walls or (sx, sy) in blocked:
+                        continue
+                    if reach == 2 and grid[ny - dy, nx - dx] not in (T.WALL,):
+                        continue                # only across a counter
+                    spots.setdefault((sx, sy), (n, name))
+        if not spots:
+            return
+        if (x, y) in spots:
+            n, face = spots[(x, y)]
+            self.talk_target = n
+            if FACING.get(mem[W_PLAYER_FACING] & 0x0C) != face:
+                self.talk_action = face         # turn toward them (they block the step)
+            else:
+                self.talk_action = "a"
+                if not self.heal:
+                    done.add(n[0])
+            return
+        d = distance_field(grid, [("warp", sx, sy) for sx, sy in spots], set(blocked) | occupied,
+                           self.abilities)
+        step = first_step(d, x, y)
+        if step is not None:
+            self.talk_action = step
+            self.talk_target = spots[min(spots, key=lambda p: abs(p[0] - x) + abs(p[1] - y))][0]
 
     # -- exploring ------------------------------------------------------
 
@@ -736,6 +918,10 @@ class Navigator:
         """Bool grid: seen, walkable squares next to an unseen one."""
         walls = blocked_classes(self.abilities)
         unk = grid == T.UNKNOWN
+        for nx, ny in getattr(self, "_npcs_here", ()):
+            # Squares under NPCs that never move stay unseen: not worth a look.
+            if 0 <= ny < unk.shape[0] and 0 <= nx < unk.shape[1]:
+                unk[ny, nx] = False
         ok = ~unk & ~np.isin(grid, list(walls))
         near = np.zeros_like(unk)
         near[1:, :] |= unk[:-1, :]
@@ -827,8 +1013,13 @@ class Navigator:
         return set(b)
 
     def block(self, m, x, y, steps=400) -> None:
-        """Treat (x, y) on map m as a wall for a while."""
+        """Treat (x, y) on map m as a wall for a while.  If it is the door of
+        a building not visited yet, the building counts as locked for a long
+        while (Viridian Gym stays shut until late in the game)."""
         self.blocked.setdefault(m, {})[(x, y)] = self._steps + steps
+        for nb, exits in self.graph.links.get(m, {}).items():
+            if nb not in self.graph.visited and ("warp", x, y) in [tuple(e) for e in exits]:
+                self.locked[nb] = self._steps + 5000
 
     def _update_pockets(self, m, x, y, grid, grid_version, new_map) -> None:
         """Dead-end sections of this map (see dead_pockets), refreshed when
@@ -935,6 +1126,12 @@ class Navigator:
 
     def describe(self, map_name) -> str:
         """'Route 1 (north)' — the next area and which way the exit is."""
+        if self.mode == "visit" and self.visit_map is not None:
+            return f"Visiting {map_name(self.visit_map)} (door)"
+        if self.mode == "talk":
+            return "Talking to people here"
+        if self.mode == "heal" and self.talk_action is not None:
+            return "Healing at the counter"
         nxt = self.next_map()
         if nxt is None:
             return ""

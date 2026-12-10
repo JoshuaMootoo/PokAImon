@@ -182,6 +182,19 @@ def read_view(mem, with_npcs: bool = True) -> np.ndarray:
     return view
 
 
+def npc_sprites(mem):
+    """[(sprite index, x, y)] of the visible NPCs / items on this map."""
+    out = []
+    n = min(mem[W_NUM_SPRITES], 15)
+    for i in range(1, n + 1):
+        s1 = W_SPRITE_STATE_1 + 16 * i
+        if mem[s1] == 0 or mem[s1 + 2] == 0xFF:
+            continue
+        s2 = W_SPRITE_STATE_2 + 16 * i
+        out.append((i, mem[s2 + 5] - 4, mem[s2 + 4] - 4))
+    return out
+
+
 def npc_positions(mem):
     """Map coordinates of the visible NPCs / boulders / items on this map."""
     out = []

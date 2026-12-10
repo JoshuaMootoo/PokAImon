@@ -143,6 +143,30 @@ and water are never part of a path unless a party Pokémon knows Cut / Surf
 and the badge that allows it outside battle has been earned. Every square
 seen for the first time pays a little (0.004, up to 0.04 a move).
 
+**Buildings: visit, talk, remember.** Every unvisited building door the
+bot comes across (houses, shops, Pokémon Centers, gyms; not locked ones)
+is walked into before carrying on (dashboard: VISITING). Inside, it walks
+up to everyone (and every item ball) it hasn't talked to yet, faces them
+and presses A, across counters too (TALKING); the text and menus that
+follow are the AI's to handle. In the area the guide is heading for (Oak's
+Lab with the parcel...) it talks to everyone again on each visit. What
+each building is for is remembered in world_map.json ("service": heal /
+shop / gym, plus who it has talked to). A door that turns out to be locked
+(Viridian Gym) is skipped for a long while.
+
+**Healing.** When the team is below 35% of its total HP, the bot heads for
+the nearest Pokémon Center it knows and talks to the nurse (HEALING),
+until the team is back above 95%.
+
+**Type matchups.** The battle observation already gives every move's
+effectiveness against the foe's types. Choosing a super-effective move now
+pays 0.05; choosing a not-very-effective one (-0.02) or one with no effect
+(-0.05) costs, when a better damaging move with PP was available.
+
+**Evolutions are never cancelled.** While a Pokémon is evolving (the game's
+EvolveMon routine, hooked in the emulator) a press of B is turned into A
+and costs 0.02, since holding B is what stops an evolution.
+
 **No walking into known walls.** If the AI picks a direction into a square
 the tile log already knows is a wall (or water / a cut tree it can't pass
 yet), the env presses a direction that can move instead (the route's next
