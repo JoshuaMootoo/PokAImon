@@ -118,6 +118,19 @@ so running in circles earns nothing. The dashboard shows the next area, e.g.
 "Heading for Viridian City (north)". The guide now also covers the parcel
 errand: Viridian Mart for Oak's Parcel, back to Oak's Lab, then north.
 
+**Autopilot on known ground.** Once an area is mapped, the bot doesn't
+re-learn how to cross it: when it is walking, on a visited area, and every
+square of the planned path to the next exit has been seen, the env walks
+that path itself (the dashboard shows AUTOPILOT). Unexplored ground,
+battles, menus, talking and the goal area itself are left to the AI. If a
+step keeps bumping into something (an NPC, an event), that square is
+treated as blocked for a while and the AI gets control back. The route
+planner only uses exits that can be walked to from where the bot entered
+an area (Route 2's north edge can't be reached from its south half; the way
+is through Viridian Forest). Cut trees and water are never part of a path
+unless a party Pokémon knows Cut / Surf and the badge that allows it
+outside battle has been earned.
+
 **Rewards that caused loops (fixed).** The entropy bonus was 0.15, which kept
 the policy almost random (entropy 1.89 of a possible 1.95 after 30M steps);
 it is now 0.02. Standing on a familiar square no longer pays (exploration
@@ -127,7 +140,7 @@ whiting out costs 2 once.
 
 **Dashboard extras.** Each team member has an XP bar (progress to the next
 level, using that species' growth rate from the ROM). Settings (S) has a
-Volume setting (0-100%).
+volume slider and dropdowns for the aspect ratio and sprite set.
 
 Models trained before move knowledge and the world map still load but play
 without them. To get a model that uses them, train from scratch.

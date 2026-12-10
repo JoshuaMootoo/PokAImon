@@ -141,6 +141,7 @@ class PokemonBlueEnv(gymnasium.Env):
         nav_step_reward: float = 0.02,
         nav_map_reward: float = 1.0,
         whiteout_penalty: float = 2.0,
+        autopilot: bool = True,
     ):
         super().__init__()
 
@@ -165,6 +166,14 @@ class PokemonBlueEnv(gymnasium.Env):
         self.nav_step_reward = nav_step_reward
         self.nav_map_reward = nav_map_reward
         self.whiteout_penalty = whiteout_penalty
+        # Autopilot: on a mapped area with a known way to the next exit, walk
+        # the planned route instead of the policy's move (see _autopilot_move).
+        self.autopilot = autopilot
+        self.autopilot_active = False
+        self.last_action = 0
+        self._auto_fail = 0
+        self._auto_cooldown = 0
+        self._auto_last_pos = None
 
         # Load initial save state bytes once — avoids filesystem access during rollouts
         with open(init_state_path, "rb") as f:
@@ -216,6 +225,7 @@ class PokemonBlueEnv(gymnasium.Env):
         # map.  Persists across episodes and is saved with the live run.
         self.tile_map = T.TileMap()
         self.view = None                   # last read_view(): squares on screen
+        self._tiles_map, self._tiles_settled = -1, 0
         # What the game's UI shows (menu, text box, battle menu, ...) and for
         # how many steps it has shown it.
         self.ui = U.UIState()
@@ -286,7 +296,19 @@ class PokemonBlueEnv(gymnasium.Env):
         self.prev_money = read_bcd(self.pyboy.memory, MONEY_0, 3)
 
     def step(self, action: int):
+        if self.autopilot:
+            # A step takes ~17 frames and actions are 16, so the player is
+            # often still mid-step (and its coordinates not yet updated) when
+            # a move ends.  Let that step finish before planning the next.
+            self._finish_walk()
+        auto = self._autopilot_move()
+        self.autopilot_active = auto is not None
+        if auto is not None:
+            action = auto
+        self.last_action = int(action)
         self._press_action(action)
+        if self.autopilot_active:
+            self._finish_walk()
 
         obs = self._get_obs()
         reward = self._compute_reward()
@@ -312,6 +334,7 @@ class PokemonBlueEnv(gymnasium.Env):
             "whiteouts": self.whiteouts,
             "ui": self.ui.name,
             "next_area": self.nav.next_map(),
+            "autopilot": self.autopilot_active,
             "steps_to_exit": self.nav.steps_to_exit,
         }
         return obs, reward, terminated, truncated, info
@@ -524,6 +547,16 @@ class PokemonBlueEnv(gymnasium.Env):
             return
         if not T.overworld_settled(mem):
             return
+        # Right after a warp the map id has changed but the screen can still
+        # show the previous map for a few steps; logging it then would paint
+        # the old area into the new one.  Wait until the map has been
+        # settled for a few steps.
+        m = mem[MAP_ID]
+        if m != self._tiles_map:
+            self._tiles_map, self._tiles_settled = m, 0
+        self._tiles_settled += 1
+        if self._tiles_settled < 4:
+            return
         view = T.read_view(mem)
         if self.tile_map.record(mem, view):
             self.view = view
@@ -626,7 +659,9 @@ class PokemonBlueEnv(gymnasium.Env):
         if tile not in self.visited_tiles:
             self.visited_tiles.add(tile)
             self.steps_since_new_tile = 0
-        elif walking:
+        elif self.prev_nav is not None and self.prev_nav[0] != tile[0]:
+            self.steps_since_new_tile = 0       # moved on to another area
+        elif walking and not self.autopilot_active:
             self.steps_since_new_tile += 1
 
         # Stuck penalty — grows the longer the agent walks around without
@@ -760,6 +795,71 @@ class PokemonBlueEnv(gymnasium.Env):
         self.prev_battle_flag = cur_battle_flag
 
         return reward
+
+    def _finish_walk(self, max_frames: int = 24) -> None:
+        mem = self.pyboy.memory
+        if mem[T.W_WALK_COUNTER] == 0 or is_in_battle(mem):
+            return
+        n = 0
+        while mem[T.W_WALK_COUNTER] != 0 and n < max_frames:
+            self._tick(1, render=False)
+            n += 1
+        self._tick(1, render=True)
+        self._update_tiles()
+        self.nav.update(mem, self.tile_map, self.guide.target_map_id, self.tile_map.version)
+
+    def autopilot_ready(self) -> bool:
+        """Would the next step be walked by the autopilot?"""
+        return self._auto_cooldown == 0 and self._autopilot_check() is not None
+
+    def _autopilot_check(self):
+        """The planned move if the autopilot may take this step, else None.
+
+        It drives only when: walking (no battle, menu or text box), this map
+        has been visited and its links are known, there is a path to the exit
+        toward the guide's target, and every square on that path has been
+        seen.  Everything else (unexplored ground, battles, menus, talking)
+        is left to the policy."""
+        if not self.autopilot:
+            return None
+        mem = self.pyboy.memory
+        nav = self.nav
+        if is_in_battle(mem) or self.ui.state != U.FREE or self.ui.waiting:
+            return None
+        m = mem[MAP_ID]
+        if m not in nav.graph.visited or not nav.exits or nav.step_dir is None:
+            return None
+        if nav.steps_to_exit > 0 and not nav.path_is_mapped(
+                mem[PLAYER_X], mem[PLAYER_Y], self.tile_map.grid(m)):
+            return None
+        return ACTIONS.index(nav.step_dir)
+
+    def _autopilot_move(self):
+        """Decide this step's autopilot move, handling bumps: if the planned
+        step keeps not moving the player (an NPC in the way, an event that
+        stops you), mark that square blocked for a while and hand control
+        back to the policy for a few dozen moves."""
+        if self._auto_cooldown > 0:
+            self._auto_cooldown -= 1
+            return None
+        mem = self.pyboy.memory
+        pos = (mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y])
+        if self.autopilot_active and pos == self._auto_last_pos and self.ui.state == U.FREE:
+            self._auto_fail += 1
+        else:
+            self._auto_fail = 0
+        self._auto_last_pos = pos
+        move = self._autopilot_check()
+        if move is None:
+            return None
+        if self._auto_fail >= 4:
+            dx, dy = Wd.STEP[ACTIONS[move]]
+            self.nav.block(pos[0], pos[1] + dx, pos[2] + dy)
+            self.nav._plan_step = -1000          # re-plan around it
+            self._auto_fail = 0
+            self._auto_cooldown = 30
+            return None
+        return move
 
     def _route_reward(self, mem) -> float:
         nav = self.nav

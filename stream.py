@@ -142,6 +142,8 @@ class LiveEnv(gymnasium.Wrapper):
     def step(self, action):
         self.live.before_step(int(action))
         result = self.env.step(action)
+        # Show the button actually pressed (the autopilot may have walked)
+        self.live.overlay.set_action(ACTIONS[self.env.unwrapped.last_action])
         self.live.after_step()
         return result
 
@@ -197,6 +199,9 @@ class Live:
     def next_forced_action(self):
         """Random move while unsticking, else None (let the model decide)."""
         a = self.args
+        if self.env.autopilot_ready():
+            self.random_left = 0       # following a known route: nothing to unstick
+            return None
         if a.stuck_after and self.env.steps_since_new_tile >= a.stuck_after and self.random_left == 0:
             self.random_left = UNSTICK_BURST
             self.overlay.toast("Stuck for a while: trying random moves", (255, 210, 80))

@@ -212,7 +212,11 @@ class Overlay:
         self.under = None
         self.settings_open = False
         self.settings_row = 0
-        self._settings_hits = []         # [(rect, row, delta)]
+        self._settings_hits = []         # [(rect, row, action)]
+        self._dropdown_open = None       # row whose list is open (0 aspect, 1 sprites)
+        self._dropdown_pick = 0          # highlighted option while open
+        self._slider_drag = False        # dragging the volume slider
+        self._slider_track = None        # its track rect (canvas coords)
         self._fonts = {}
         self._sprites = {}
         self._circles = {}
@@ -372,6 +376,11 @@ class Overlay:
                 self._relayout()
             elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and self.settings_open:
                 self._settings_click(ev.pos)
+            elif ev.type == pygame.MOUSEMOTION and self._slider_drag:
+                self._slider_to(self._canvas_pos(ev.pos)[0], save=False)
+            elif ev.type == pygame.MOUSEBUTTONUP and ev.button == 1 and self._slider_drag:
+                self._slider_drag = False
+                self._slider_to(self._canvas_pos(ev.pos)[0])
             elif ev.type == pygame.KEYDOWN:
                 if self.settings_open:
                     self._settings_key(ev.key)
@@ -400,7 +409,7 @@ class Overlay:
         elif is_installed(key):
             note = ("Downloaded", GREEN)
         else:
-            note = ("Not downloaded: press Enter or click here to download", YELLOW)
+            note = ("Not downloaded: press D or click here to download", YELLOW)
         return [
             ("Aspect ratio", self.settings["aspect"], None),
             ("Pokémon sprites", SPRITE_SETS[key][1], note),
@@ -409,6 +418,17 @@ class Overlay:
         ]
 
     def _settings_key(self, key):
+        if self._dropdown_open is not None:
+            options = self._dropdown_options(self._dropdown_open)
+            if key in (pygame.K_ESCAPE, pygame.K_s):
+                self._dropdown_open = None
+            elif key == pygame.K_UP:
+                self._dropdown_pick = (self._dropdown_pick - 1) % len(options)
+            elif key == pygame.K_DOWN:
+                self._dropdown_pick = (self._dropdown_pick + 1) % len(options)
+            elif key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+                self._pick_option(self._dropdown_open, options[self._dropdown_pick][0])
+            return
         if key in (pygame.K_s, pygame.K_ESCAPE):
             self.settings_open = False
         elif key == pygame.K_UP:
@@ -419,33 +439,90 @@ class Overlay:
             self._change_setting(self.settings_row, -1)
         elif key == pygame.K_RIGHT:
             self._change_setting(self.settings_row, 1)
+        elif key == pygame.K_d and self.settings_row == 1:
+            self._start_download(self.settings["sprite_set"])
         elif key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-            if self.settings_row == 1:
-                self._start_download(self.settings["sprite_set"])
+            if self.settings_row in (0, 1):
+                self._open_dropdown(self.settings_row)
             else:
                 self._change_setting(self.settings_row, 1)
 
+    def _dropdown_options(self, row):
+        """[(key, label)] for a dropdown row."""
+        if row == 0:
+            return [(k, k) for k in ASPECT_RATIOS]
+        return [(k, SPRITE_SETS[k][1]) for k in SPRITE_SETS]
+
+    def _open_dropdown(self, row):
+        self._dropdown_open = row
+        current = self.settings["aspect"] if row == 0 else self.settings["sprite_set"]
+        keys = [k for k, _ in self._dropdown_options(row)]
+        self._dropdown_pick = keys.index(current) if current in keys else 0
+
+    def _pick_option(self, row, key):
+        self._dropdown_open = None
+        if row == 0:
+            self._set_aspect(key)
+        else:
+            self.settings["sprite_set"] = key
+            self._sprites.clear()
+            self.panel = None
+            save_settings(self.settings)
+
+    def _canvas_pos(self, pos):
+        return pos[0] - self.canvas.left, pos[1] - self.canvas.top
+
     def _settings_click(self, pos):
-        x, y = pos[0] - self.canvas.left, pos[1] - self.canvas.top
-        for rect, row, delta in self._settings_hits:
-            if rect.collidepoint(x, y):
-                self.settings_row = row
-                if delta == "download":
-                    self._start_download(self.settings["sprite_set"])
-                else:
-                    self._change_setting(row, delta)
+        x, y = self._canvas_pos(pos)
+        for rect, row, action in self._settings_hits:
+            if not rect.collidepoint(x, y):
+                continue
+            if isinstance(action, tuple) and action[0] == "option":
+                self._pick_option(row, action[1])
                 return
+            if self._dropdown_open is not None:
+                continue                 # only the list takes clicks while open
+            self.settings_row = row
+            if action == "download":
+                self._start_download(self.settings["sprite_set"])
+            elif action == "dropdown":
+                if self._dropdown_open == row:
+                    self._dropdown_open = None
+                else:
+                    self._open_dropdown(row)
+            elif action == "slider":
+                self._slider_drag = True
+                self._slider_to(x, save=False)
+            else:
+                self._change_setting(row, action)
+            return
+        self._dropdown_open = None       # click elsewhere closes the list
+
+    def _slider_to(self, x, save=True):
+        track = self._slider_track
+        if track is None:
+            return
+        frac = min(max((x - track.left) / max(track.width, 1), 0.0), 1.0)
+        self.settings["volume"] = int(round(frac * 100))
+        self.apply_volume()
+        if save:
+            save_settings(self.settings)
+
+    def _set_aspect(self, name):
+        self.settings["aspect"] = name
+        ratio = ASPECT_RATIOS[name]
+        if ratio and not self.settings["fullscreen"]:
+            h = self.window.get_height()
+            pygame.display.set_mode((round(h * ratio), h), pygame.RESIZABLE)
+        self._relayout()
+        save_settings(self.settings)
 
     def _change_setting(self, row, delta):
         if row == 0:
             options = list(ASPECT_RATIOS)
             i = (options.index(self.settings["aspect"]) + delta) % len(options)
-            self.settings["aspect"] = options[i]
-            ratio = ASPECT_RATIOS[options[i]]
-            if ratio and not self.settings["fullscreen"]:
-                h = self.window.get_height()
-                pygame.display.set_mode((round(h * ratio), h), pygame.RESIZABLE)
-            self._relayout()
+            self._set_aspect(options[i])
+            return
         elif row == 1:
             options = list(SPRITE_SETS)
             i = (options.index(self.settings["sprite_set"]) + delta) % len(options)
@@ -456,7 +533,7 @@ class Overlay:
             self._set_fullscreen(not self.settings["fullscreen"])
             return
         elif row == 3:
-            vol = min(100, max(0, self.settings["volume"] + 10 * delta))
+            vol = min(100, max(0, self.settings["volume"] + 5 * delta))
             self.settings["volume"] = vol
             self.apply_volume()
         save_settings(self.settings)
@@ -508,6 +585,7 @@ class Overlay:
         pygame.draw.rect(canvas, CARD_EDGE, box, width=max(1, S(1)), border_radius=S(16))
         canvas.blit(self.font(22, True).render("Settings", True, TEXT), (box.left + S(24), box.top + S(18)))
         self._settings_hits = []
+        dropdown_btns = {}
         for i, (label, value, note) in enumerate(self._settings_rows()):
             row = self.R(x + 16, y + 66 + i * 62, w - 32, 54)
             if i == self.settings_row:
@@ -519,20 +597,79 @@ class Overlay:
                             (row.left + S(14), row.top + S(30)))
                 if note[1] == YELLOW:
                     self._settings_hits.append((pygame.Rect(row.left, row.top, row.width // 2, row.height), i, "download"))
-            # < value >
-            val = self.font(16, True).render(value, True, TEXT)
-            arrow = S(7)
-            rx = row.right - S(14) - arrow
-            lx = rx - S(16) - val.get_width() - S(16)
             cy = row.centery
-            for ax, d in ((lx, -1), (rx, 1)):
-                pts = [(ax - d * arrow // 2, cy - arrow), (ax + d * arrow, cy), (ax - d * arrow // 2, cy + arrow)]
+            if i in (0, 1):
+                # Dropdown button: current value and a caret
+                btn = pygame.Rect(0, 0, S(190) if i == 0 else S(240), S(34))
+                btn.midright = (row.right - S(14), cy)
+                pygame.draw.rect(canvas, (18, 22, 40), btn, border_radius=S(8))
+                pygame.draw.rect(canvas, ACCENT if self._dropdown_open == i else CARD_EDGE, btn,
+                                 width=max(1, S(1)), border_radius=S(8))
+                val = self.font(15, True).render(value, True, TEXT)
+                canvas.blit(val, (btn.left + S(12), cy - val.get_height() // 2))
+                cx, a7 = btn.right - S(16), S(5)
+                pts = [(cx - a7, cy - a7 // 2), (cx + a7, cy - a7 // 2), (cx, cy + a7 // 2 + S(2))]
                 pygame.gfxdraw.aapolygon(canvas, pts, ACCENT)
                 pygame.gfxdraw.filled_polygon(canvas, pts, ACCENT)
-                self._settings_hits.append((pygame.Rect(ax - S(16), cy - S(16), S(32), S(32)), i, d))
-            canvas.blit(val, (lx + S(16), cy - val.get_height() // 2))
+                self._settings_hits.append((btn, i, "dropdown"))
+                dropdown_btns[i] = btn
+            elif i == 3:
+                # Volume slider
+                vol = self.settings["volume"]
+                val = self.font(15, True).render(f"{vol}%", True, TEXT)
+                track = pygame.Rect(0, 0, S(220), max(4, S(6)))
+                track.midright = (row.right - S(24), cy)
+                canvas.blit(val, (track.left - S(18) - val.get_width(), cy - val.get_height() // 2))
+                pygame.draw.rect(canvas, (18, 22, 40), track, border_radius=track.height // 2)
+                fill = track.copy()
+                fill.width = int(track.width * vol / 100)
+                if fill.width:
+                    pygame.draw.rect(canvas, ACCENT, fill, border_radius=track.height // 2)
+                self._circle(canvas, TEXT, (track.left + fill.width, cy), S(9))
+                self._circle(canvas, ACCENT, (track.left + fill.width, cy), S(6))
+                self._slider_track = track
+                self._settings_hits.append((track.inflate(S(20), S(26)), i, "slider"))
+            else:
+                # < value >
+                val = self.font(16, True).render(value, True, TEXT)
+                arrow = S(7)
+                rx = row.right - S(14) - arrow
+                lx = rx - S(16) - val.get_width() - S(16)
+                for ax, d in ((lx, -1), (rx, 1)):
+                    pts = [(ax - d * arrow // 2, cy - arrow), (ax + d * arrow, cy), (ax - d * arrow // 2, cy + arrow)]
+                    pygame.gfxdraw.aapolygon(canvas, pts, ACCENT)
+                    pygame.gfxdraw.filled_polygon(canvas, pts, ACCENT)
+                    self._settings_hits.append((pygame.Rect(ax - S(16), cy - S(16), S(32), S(32)), i, d))
+                canvas.blit(val, (lx + S(16), cy - val.get_height() // 2))
+
+        if self._dropdown_open in dropdown_btns:
+            # The open list, drawn last so it sits on top; its hits go first.
+            row_i = self._dropdown_open
+            btn = dropdown_btns[row_i]
+            options = self._dropdown_options(row_i)
+            current = self.settings["aspect"] if row_i == 0 else self.settings["sprite_set"]
+            item_h = S(34) if len(options) <= 8 else S(28)
+            lst = pygame.Rect(btn.left, btn.bottom + S(4), btn.width, item_h * len(options) + S(8))
+            if lst.bottom > canvas.get_height() - S(8):          # open upwards if no room
+                lst.bottom = btn.top - S(4)
+            pygame.draw.rect(canvas, (14, 18, 34), lst, border_radius=S(8))
+            pygame.draw.rect(canvas, ACCENT, lst, width=max(1, S(1)), border_radius=S(8))
+            hits = []
+            for k, (key, name) in enumerate(options):
+                it = pygame.Rect(lst.left + S(4), lst.top + S(4) + k * item_h, lst.width - S(8), item_h)
+                if k == self._dropdown_pick:
+                    pygame.draw.rect(canvas, SLOT, it, border_radius=S(6))
+                color = GOLD if key == current else TEXT
+                t = self.font(14, key == current).render(name, True, color)
+                canvas.blit(t, (it.left + S(10), it.centery - t.get_height() // 2))
+                if row_i == 1 and is_installed(key):
+                    mark = self.font(11).render("downloaded", True, GREEN)
+                    canvas.blit(mark, (it.right - mark.get_width() - S(8), it.centery - mark.get_height() // 2))
+                hits.append((it, row_i, ("option", key)))
+            self._settings_hits = hits + self._settings_hits
+
         hint = self.font(12).render(
-            "Up/Down choose   Left/Right change   Enter download sprites   S or Esc close",
+            "Up/Down choose   Left/Right change   Enter open list   D download sprites   S or Esc close",
             True, MUTED)
         canvas.blit(hint, hint.get_rect(midbottom=(box.centerx, box.bottom - S(16))))
 
@@ -660,6 +797,10 @@ class Overlay:
             x = self._learning_chip(s, x)
         if self.env.pyboy.memory[BATTLE_FLAG]:
             r = self._chip(s, "IN BATTLE", x, S(22), TEXT, RED, right=True)
+            x = r.left - S(10)
+        elif getattr(self.env, "autopilot_active", False):
+            # Walking a mapped route, not the policy's own moves
+            r = self._chip(s, "AUTOPILOT", x, S(22), (10, 14, 26), GREEN, right=True)
             x = r.left - S(10)
         if self.muted:
             r = self._chip(s, "MUTED (M)", x, S(22), TEXT, DIM, right=True)

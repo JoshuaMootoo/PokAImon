@@ -129,6 +129,7 @@ class WorldGraph:
     def __init__(self):
         self.links: dict[int, dict[int, list]] = {}
         self.visited: set[int] = set()
+        self._reach_cache = {}
 
     def observe(self, mem) -> bool:
         """Read the current map's header.  Returns True if anything new."""
@@ -169,47 +170,108 @@ class WorldGraph:
             out.update(ns)
         return out
 
-    def route(self, start: int, target: int, town: TownMap):
+    def route(self, start: int, target: int, town: TownMap, tile_map=None,
+              start_pos=None, abilities=frozenset(), blocked=None):
         """Shortest known chain of maps from start toward target.
 
         Returns (path, hops) where path is [start, next, ..., end] and hops
         is the estimated number of map changes to the target (exact when the
-        whole way is known)."""
+        whole way is known).
+
+        An exit only counts if it can be walked to from where the player
+        enters that map (using the tile log, with unknown squares counted as
+        walkable and trees / water blocked unless Cut / Surf can be used).
+        This matters on maps split in two, like Route 2: its north edge
+        leads to Pewter City, but from the south half the only way there is
+        through Viridian Forest."""
+        import heapq
         if start == target:
             return [start], 0
-        # Dijkstra over known links; an unvisited map ends a path with the
-        # Town Map distance to the target as its estimated remaining cost.
-        import heapq
-        best = {start: 0}
+        blocked = blocked or {}
+
+        def exits_from(m, arrival):
+            """Neighbours of m reachable from the arrival squares."""
+            links = self.links.get(m, {})
+            grid = tile_map.grid(m) if tile_map is not None else None
+            if grid is None or not arrival:
+                return list(links)
+            key = (m, arrival, abilities, int((grid != T.UNKNOWN).sum()),
+                   tuple(sorted(blocked.get(m, ()))))
+            hit = self._reach_cache.get(key)
+            if hit is None:
+                seen = reachable(grid, arrival, abilities, set(blocked.get(m, ())))
+                hit = [nb for nb, exits in links.items()
+                       if any(_reaches(seen, grid, e) for e in exits)]
+                if len(self._reach_cache) > 512:
+                    self._reach_cache.clear()
+                self._reach_cache[key] = hit
+            return hit
+
+        def arrival_in(nb, frm):
+            """Squares of nb where you come in from frm (its exits back to frm).
+            For a map edge, only the squares known to be walkable (the gap in
+            the wall where the two maps join), if any are known."""
+            grid = tile_map.grid(nb) if tile_map is not None else None
+            back = self.links.get(nb, {}).get(frm)
+            if grid is None or not back:
+                return None
+            sqs = []
+            for e in back:
+                cells = _exit_squares(grid, e)
+                if e[0] != "warp":
+                    known = [(x, y) for x, y in cells
+                             if grid[y, x] not in (T.UNKNOWN, T.WALL, T.TREE, T.WATER, T.SIGN)]
+                    cells = known or cells
+                sqs.extend(cells)
+            return frozenset(sqs)
+
+        s0 = (start, frozenset([start_pos]) if start_pos else None)
+        best = {s0: 0}
         prev = {}
-        heap = [(0, start)]
-        end, end_cost = start, float("inf")
+        heap = [(0, 0, s0)]
+        tie = 1
+        end, end_cost = s0, float("inf")
         while heap:
-            g, m = heapq.heappop(heap)
-            if g > best.get(m, 1e9):
+            g, _, st = heapq.heappop(heap)
+            if g > best.get(st, 1e9):
                 continue
+            m, arrival = st
             if m == target:
                 if g < end_cost:
-                    end, end_cost = m, g
+                    end, end_cost = st, g
                 break
             if m not in self.visited:
-                est = g + town.distance(m, target) + 0.5
+                # Not visited: guess the rest from the Town Map.  Buildings,
+                # gates and caves share the Town Map spot of the town or
+                # route they belong to, which can be far off (Viridian
+                # Forest's north gate sits with Route 2, not Pewter).  So a
+                # map entered by a door is scored no worse than the map the
+                # door is in, plus 1 for being a building that may lead
+                # nowhere.
+                h = town.distance(m, target)
+                par = prev.get(st)
+                if par is not None and any(e[0] == "warp" for e in
+                                           self.links.get(par[0], {}).get(m, [])):
+                    h = min(h, town.distance(par[0], target)) + 1
+                est = g + h + 0.5
                 if est < end_cost:
-                    end, end_cost = m, est
+                    end, end_cost = st, est
                 continue
-            for nb in self.links.get(m, {}):
+            for nb in exits_from(m, arrival):
+                nst = (nb, arrival_in(nb, m))
                 ng = g + 1
-                if ng < best.get(nb, 1e9):
-                    best[nb] = ng
-                    prev[nb] = m
-                    heapq.heappush(heap, (ng, nb))
+                if ng < best.get(nst, 1e9):
+                    best[nst] = ng
+                    prev[nst] = st
+                    heapq.heappush(heap, (ng, tie, nst))
+                    tie += 1
         if end_cost == float("inf"):          # nothing known leads anywhere
             return [start], float(town.distance(start, target)) + 1.0
         path = [end]
-        while path[-1] != start:
+        while path[-1] != s0:
             path.append(prev[path[-1]])
         path.reverse()
-        return path, end_cost
+        return [st[0] for st in path], end_cost
 
     # -- save / load ----------------------------------------------------
 
@@ -243,17 +305,112 @@ class WorldGraph:
 
 _BLOCKED = {T.WALL, T.WATER, T.SIGN, T.TREE}
 
+# Field moves (pret/pokered: Cut needs the Cascade Badge, Surf the Soul Badge)
+MOVE_CUT, MOVE_SURF = 0x0F, 0x39
+BADGE_CASCADE, BADGE_SOUL = 0x02, 0x10
+W_PARTY_COUNT = 0xD163
+W_PARTY_MONS = 0xD16B            # 44 bytes each; moves at +8..+11
+W_OBTAINED_BADGES = 0xD356
 
-def distance_field(grid: np.ndarray, exits: list) -> np.ndarray:
+
+def field_moves(mem) -> frozenset:
+    """Which obstacles the player can get past right now: 'cut' (cut trees)
+    and 'surf' (water).  Needs the badge and a party Pokemon that knows it."""
+    moves = set()
+    for i in range(min(mem[W_PARTY_COUNT], 6)):
+        base = W_PARTY_MONS + 44 * i
+        moves.update(mem[base + 8 + k] for k in range(4))
+    badges = mem[W_OBTAINED_BADGES]
+    out = set()
+    if MOVE_CUT in moves and badges & BADGE_CASCADE:
+        out.add("cut")
+    if MOVE_SURF in moves and badges & BADGE_SOUL:
+        out.add("surf")
+    return frozenset(out)
+
+
+def blocked_classes(abilities=frozenset()) -> set:
+    b = set(_BLOCKED)
+    if "cut" in abilities:
+        b.discard(T.TREE)
+    if "surf" in abilities:
+        b.discard(T.WATER)
+    return b
+
+
+def _can_step(grid, ax, ay, bx, by, walls, blocked) -> bool:
+    """Can the player step from square A to the neighbouring square B?
+    Ledges are one-way: only crossed going down."""
+    if grid[by, bx] in walls or (bx, by) in blocked:
+        return False
+    if (grid[by, bx] == T.LEDGE or grid[ay, ax] == T.LEDGE) and by != ay + 1:
+        return False
+    return True
+
+
+def _exit_squares(grid, e):
+    h, w = grid.shape
+    if e[0] == "warp":
+        return [(e[1], e[2])] if 0 <= e[1] < w and 0 <= e[2] < h else []
+    if e[0] == "N":
+        return [(x, 0) for x in range(w)]
+    if e[0] == "S":
+        return [(x, h - 1) for x in range(w)]
+    if e[0] == "W":
+        return [(0, y) for y in range(h)]
+    return [(w - 1, y) for y in range(h)]
+
+
+def _reaches(seen, grid, e) -> bool:
+    """Is exit e reachable in the `seen` grid?  A warp counts if the player
+    can stand next to it (its square may be logged wrongly as wall)."""
+    h, w = grid.shape
+    for x, y in _exit_squares(grid, e):
+        if seen[y, x]:
+            return True
+        if e[0] == "warp":
+            for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < w and 0 <= ny < h and seen[ny, nx]:
+                    return True
+    return False
+
+
+def reachable(grid, starts, abilities=frozenset(), blocked=()) -> np.ndarray:
+    """Bool grid of squares the player can walk to from any of `starts`
+    (unknown squares count as walkable)."""
+    h, w = grid.shape
+    walls = blocked_classes(abilities)
+    seen = np.zeros((h, w), dtype=bool)
+    q = deque()
+    for x, y in starts:
+        if 0 <= x < w and 0 <= y < h and not seen[y, x]:
+            seen[y, x] = True
+            q.append((x, y))
+    while q:
+        x, y = q.popleft()
+        for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+            nx, ny = x + dx, y + dy
+            if 0 <= nx < w and 0 <= ny < h and not seen[ny, nx] \
+                    and _can_step(grid, x, y, nx, ny, walls, blocked):
+                seen[ny, nx] = True
+                q.append((nx, ny))
+    return seen
+
+
+def distance_field(grid: np.ndarray, exits: list, blocked=(),
+                   abilities=frozenset()) -> np.ndarray:
     """Steps from every square of `grid` to the nearest of `exits` (int32,
     -1 = no known way).  Unknown squares count as walkable.  Ledges can only
-    be crossed going down."""
+    be crossed going down.  `blocked` squares (x, y) count as walls."""
     h, w = grid.shape
     dist = np.full((h, w), -1, dtype=np.int32)
     q = deque()
 
+    walls = blocked_classes(abilities)
+
     def passable(x, y):
-        return grid[y, x] not in _BLOCKED
+        return grid[y, x] not in walls and (x, y) not in blocked
 
     for e in exits:
         if e[0] == "warp":
@@ -284,10 +441,7 @@ def distance_field(grid: np.ndarray, exits: list) -> np.ndarray:
             px, py = x + dx, y + dy
             if not (0 <= px < w and 0 <= py < h) or dist[py, px] >= 0:
                 continue
-            if not passable(px, py):
-                continue
-            moving_down = dy == -1          # pred above us, stepping down
-            if (grid[y, x] == T.LEDGE or grid[py, px] == T.LEDGE) and not moving_down:
+            if not passable(px, py) or not _can_step(grid, px, py, x, y, walls, blocked):
                 continue
             dist[py, px] = nd
             q.append((px, py))
@@ -348,6 +502,11 @@ class Navigator:
         self._steps = 0
         self._bfs_step = -100
         self._settled_steps = 0
+        # Squares the autopilot bumped into (an NPC standing still, a
+        # cutscene trigger, a mislabelled tile): map -> {(x, y): expiry step}.
+        self.blocked: dict[int, dict] = {}
+        self.abilities = frozenset()      # 'cut' / 'surf' when usable
+        self._plan_step = -1000
 
     def next_map(self):
         return self.path[1] if len(self.path) > 1 else None
@@ -371,31 +530,74 @@ class Navigator:
         changed = False
         if self._settled_steps == 4 or (self._settled_steps > 4 and self._steps % 16 == 0):
             changed = self.graph.observe(mem)
-        if new_map or changed or target != self.target or not self.path:
+        if self._steps % 16 == 1 or new_map:
+            abil = field_moves(mem)
+            if abil != self.abilities:
+                self.abilities, changed = abil, True
+        x, y = mem[W_X_COORD], mem[W_Y_COORD]
+        replan = self._steps - self._plan_step >= 64     # the tile log has grown
+        if new_map or changed or replan or target != self.target or not self.path:
             self.map_id, self.target = m, target
-            self.path, self.hops = self.graph.route(m, target, self.town)
+            self._plan_step = self._steps
+            blocked = {mm: set(self._blocked_here(mm)) for mm in self.blocked}
+            self.path, self.hops = self.graph.route(
+                m, target, self.town, tile_map, (x, y) if self._settled_steps >= 4 else None,
+                self.abilities, blocked)
             nxt = self.next_map()
             self.exits = list(self.graph.links.get(m, {}).get(nxt, [])) if nxt is not None else []
             self._dist_key = None
         grid = tile_map.grid(m)
-        key = (m, tuple(self.exits))
+        blocked = self._blocked_here(m)
+        key = (m, tuple(self.exits), tuple(sorted(blocked)), self.abilities)
         stale = grid_version != self._grid_version and self._steps - self._bfs_step >= 8
         if grid is not None and self.exits and (key != self._dist_key or stale
                                                 or self.dist is None
                                                 or self.dist.shape != grid.shape):
             # Recomputed when the route changes, and at most every 8 steps
             # while newly seen squares change the map.
-            self.dist = distance_field(grid, self.exits)
+            self.dist = distance_field(grid, self.exits, blocked, self.abilities)
             self._dist_key, self._grid_version = key, grid_version
             self._bfs_step = self._steps
         elif not self.exits or grid is None:
             self.dist = None
             self._dist_key = None
-        x, y = mem[W_X_COORD], mem[W_Y_COORD]
         self.steps_to_exit = self.distance_at(x, y)
         self.step_dir = first_step(self.dist, x, y) if self.dist is not None else None
         if self.steps_to_exit == 0 and grid is not None:
             self.step_dir = self._exit_dir(x, y, grid.shape)
+
+    def _blocked_here(self, m) -> set:
+        b = self.blocked.get(m)
+        if not b:
+            return set()
+        for sq in [sq for sq, until in b.items() if until <= self._steps]:
+            del b[sq]
+        return set(b)
+
+    def block(self, m, x, y, steps=400) -> None:
+        """Treat (x, y) on map m as a wall for a while."""
+        self.blocked.setdefault(m, {})[(x, y)] = self._steps + steps
+
+    def path_is_mapped(self, x, y, grid, limit=500) -> bool:
+        """True if every square on the planned path from (x, y) to the exit
+        has been seen (none are guesses)."""
+        d = self.dist
+        if d is None or grid is None or d.shape != grid.shape:
+            return False
+        h, w = d.shape
+        for _ in range(limit):
+            if not (0 <= x < w and 0 <= y < h) or d[y, x] < 0:
+                return False
+            if grid[y, x] == T.UNKNOWN:
+                return False
+            if d[y, x] == 0:
+                return True
+            step = first_step(d, x, y)
+            if step is None:
+                return False
+            dx, dy = STEP[step]
+            x, y = x + dx, y + dy
+        return False
 
     def _exit_dir(self, x, y, shape):
         """On the exit square: which way to press to leave.  Edges: off the
