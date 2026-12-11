@@ -35,6 +35,7 @@ def _rom_tables(rom_path):
         _ROM_DATA[rom_path] = (B.MoveData(rom), Wd.TownMap(rom))
     return _ROM_DATA[rom_path]
 
+BATTLE_STALL_STEPS = 40    # moves with no HP change before the fight gets help
 W_JOY_IGNORE = 0xCD6B     # wJoyIgnore: buttons the game is ignoring (cutscenes)
 ACTIONS = ['up', 'down', 'left', 'right', 'a', 'b', 'start']
 
@@ -191,6 +192,7 @@ class PokemonBlueEnv(gymnasium.Env):
         self.wall_swaps = 0
         self.autopilot_active = False
         self.autopilot_mode = None        # "route" / "explore" while driving
+        self._battle_stall, self._battle_sig = 0, None
         self.last_action = 0
         self._auto_fail = 0
         self._auto_cooldown = 0
@@ -337,6 +339,7 @@ class PokemonBlueEnv(gymnasium.Env):
             # often still mid-step (and its coordinates not yet updated) when
             # a move ends.  Let that step finish before planning the next.
             self._finish_walk()
+        self._track_battle_stall()
         auto = self._autopilot_move()
         self.autopilot_active = auto is not None
         if auto is None:
@@ -1032,6 +1035,46 @@ class PokemonBlueEnv(gymnasium.Env):
     def _matchup_reward(self, mv) -> float:
         return self._matchup_reward_for(mv, self.moves)
 
+    def _track_battle_stall(self) -> None:
+        """Moves in this battle since any HP changed (ours or the foe's)."""
+        mem = self.pyboy.memory
+        if not is_in_battle(mem):
+            self._battle_stall, self._battle_sig = 0, None
+            return
+        sig = (round(self.ui.enemy_hp, 3), round(read_party_hp_fraction(mem), 3))
+        if sig != self._battle_sig:
+            self._battle_sig, self._battle_stall = sig, 0
+        else:
+            self._battle_stall += 1
+
+    def _battle_assist(self, st):
+        """The AI has gone BATTLE_STALL_STEPS moves without anyone losing
+        HP (stuck picking RUN against a trainer, an empty move, a menu...):
+        take FIGHT and the best move with PP for it until HP changes."""
+        self._assist_phase = getattr(self, "_assist_phase", 0) + 1
+        if st == U.BATTLE_MENU:
+            self.autopilot_mode = "fight"
+            # FIGHT is item 0, top-left: steer there, then A.
+            if self.ui.cursor == 0:
+                return ACTIONS.index("a")
+            return ACTIONS.index(("up", "left")[self._assist_phase % 2])
+        if st == U.BATTLE_MOVES:
+            self.autopilot_mode = "fight"
+            moves = self.moves
+            ok = [i for i, mv in enumerate(moves) if mv and mv["pp"] > 0]
+            if not ok:
+                return ACTIONS.index("a")       # Struggle
+            best = [i for i in ok if moves[i].get("best")] or ok
+            target = max(best, key=lambda i: moves[i].get("score", 0))
+            c = self.ui.cursor
+            if c == target:
+                return ACTIONS.index("a")
+            return ACTIONS.index("down" if target > c else "up")
+        if st in (U.LIST_MENU, U.OTHER_MENU, U.START_MENU):
+            self.autopilot_mode = "fight"
+            return ACTIONS.index("b")             # out of the bag
+        return None
+
     def autopilot_ready(self) -> bool:
         """Would the next step be walked by the autopilot?"""
         return self._auto_cooldown == 0 and self._autopilot_check() is not None
@@ -1064,6 +1107,8 @@ class PokemonBlueEnv(gymnasium.Env):
             if st == U.BATTLE_TEXT and self.ui.waiting:
                 self.autopilot_mode = "dialog"
                 return ACTIONS.index("b")
+            if self._battle_stall >= BATTLE_STALL_STEPS:
+                return self._battle_assist(st)
             return None
         if st != U.FREE or self.ui.waiting:
             if st in (U.TEXT, U.FREE, U.OTHER_MENU) and (self.ui.waiting or st == U.TEXT):
@@ -1105,7 +1150,7 @@ class PokemonBlueEnv(gymnasium.Env):
             # into a sign or a person usually opens one).
             self._auto_cooldown -= 1
             move = self._autopilot_check()
-            return move if self.autopilot_mode == "dialog" else None
+            return move if self.autopilot_mode in ("dialog", "fight") else None
         mem = self.pyboy.memory
         pos = (mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y])
         # Turning / pressing A doesn't move, nor does pushing against the

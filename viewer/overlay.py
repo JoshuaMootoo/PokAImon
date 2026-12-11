@@ -881,6 +881,7 @@ class Overlay:
             mode = getattr(self.env, "autopilot_mode", None)
             label, bg = {"explore": ("EXPLORING", YELLOW), "visit": ("VISITING", YELLOW),
                          "talk": ("TALKING", ACCENT), "dialog": ("TALKING", ACCENT),
+                         "fight": ("FIGHT ASSIST", RED),
                          "heal": ("HEALING", RED)
                          }.get(mode, ("AUTOPILOT", GREEN))
             items.append((label, (10, 14, 26), bg))
