@@ -569,13 +569,14 @@ def _can_step(grid, ax, ay, bx, by, walls, blocked) -> bool:
 
 
 # Things to press A on that aren't people, while a story event needs them:
-# map -> [((x, y), fn(event) -> bool)].  Event numbers from pret/pokered
+# map -> [((x, y), direction to face it, fn(event) -> bool)].  Event numbers from pret/pokered
 # constants/event_constants.asm.
 W_EVENT_FLAGS = 0xD747
 STORY_OBJECTS = {
     # Bill's house: once Bill (stuck as a Pokemon) has walked into his
     # machine, run the Cell Separation System on the PC at the back.
-    0x58: [((1, 4), lambda ev: ev(0x55E) and not ev(0x55B))],
+    # It's a hidden object: only works from below, facing up.
+    0x58: [((1, 4), "up", lambda ev: ev(0x55E) and not ev(0x55B))],
 }
 # Maps where a yes/no prompt should be answered YES (Bill asks for help).
 YES_MAPS = {0x58}
@@ -585,7 +586,7 @@ def story_objects(mem, m) -> list:
     """[(pseudo sprite index, x, y)] of story objects active on map m."""
     out = []
     ev = lambda i: bool(mem[W_EVENT_FLAGS + (i >> 3)] & (1 << (i & 7)))
-    for k, ((ox, oy), cond) in enumerate(STORY_OBJECTS.get(m, ())):
+    for k, ((ox, oy), _face, cond) in enumerate(STORY_OBJECTS.get(m, ())):
         if cond(ev):
             out.append((200 + k, ox, oy))
     return out
@@ -850,6 +851,8 @@ class Navigator:
         self._explore_idle = {}           # map -> (grid version, steps exploring without news)
         self._npcs_here = set()
         self._talked_visit = set()        # who was talked to on this visit (target map)
+        self._talk_skip = {}              # (map, sprite) -> step until which it isn't tried
+        self._a_key, self._a_presses = None, 0
 
     def next_map(self):
         return self.path[1] if len(self.path) > 1 else None
@@ -1060,6 +1063,7 @@ class Navigator:
                 # to everyone again on every visit.
                 done = self._talked_visit
             todo = [n for n in npcs if n[0] not in done]
+        todo = [n for n in todo if self._talk_skip.get((m, n[0]), -1) <= self._steps]
         if not todo:
             return
         self._talk_steps[m] = self._talk_steps.get(m, 0) + 1
@@ -1072,9 +1076,20 @@ class Navigator:
         if not todo:
             return
         spots = {}                              # standing square -> (npc, facing dir)
+        story_face = {200 + k: f for k, (_xy, f, _c) in enumerate(STORY_OBJECTS.get(m, ()))}
         for n in todo:
             _i, nx, ny = n
             for name, (dx, dy) in STEP.items():
+                if _i in story_face:
+                    # A thing, not a person: only from the side it is used
+                    # from, right next to it.
+                    if name != story_face[_i]:
+                        continue
+                    sx, sy = nx - dx, ny - dy
+                    if 0 <= sx < w and 0 <= sy < h and grid[sy, sx] not in walls \
+                            and (sx, sy) not in occupied and (sx, sy) not in blocked:
+                        spots.setdefault((sx, sy), (n, name))
+                    continue
                 for reach in (1, 2):
                     sx, sy = nx - dx * reach, ny - dy * reach
                     if not (0 <= sx < w and 0 <= sy < h) or (sx, sy) in occupied:
@@ -1097,6 +1112,16 @@ class Navigator:
                 self.talk_action = "a"
                 if not self.heal:
                     done.add(n[0])
+                key = (m, x, y, n[0])
+                self._a_presses = self._a_presses + 1 if key == self._a_key else 1
+                self._a_key = key
+                if self._a_presses > 6:
+                    # Pressed A here six times and nothing answered: give up
+                    # on them for a while and let the AI have the controls.
+                    self._talk_skip[(m, n[0])] = self._steps + 300
+                    self._talked_visit.add(n[0])
+                    self.graph.talked.setdefault(m, set()).add(n[0])
+                    self.talk_action, self.talk_target = None, None
             return
         d = distance_field(grid, [("warp", sx, sy) for sx, sy in spots], set(blocked) | occupied,
                            self.abilities)
