@@ -64,4 +64,25 @@ print("\nmost visited squares:")
 for (m, x, y), c in counts.most_common(12):
     print(f"   {map_name(m):24s} ({x},{y}) x{c}")
 print(f"route: {[map_name(p) for p in env.nav.path]}  target {map_name(env.guide.target_map_id)}")
+print(f"milestone: {env.guide.milestone_index} '{env.guide.milestone_name}'  hops={nav.hops}")
+m, x, y = mem[MAP_ID], mem[PLAYER_X], mem[PLAYER_Y]
+print(f"at {map_name(m)} ({x},{y})  exits={nav.exits}  mode={nav.mode}")
+print(f"links: { {map_name(k): v for k, v in nav.graph.links.get(m, {}).items()} }")
+print(f"blocked here: {nav._blocked_here(m)}")
+from env import tiles as T
+npcs = {(nx, ny) for _i, nx, ny in T.npc_sprites(mem)}
+print(f"npcs: {sorted(npcs)}")
+g = env.tile_map.grid(m)
+if g is not None:
+    bl = set(nav._blocked_here(m))
+    chars = " .#gwL^s%N"
+    print("map (@ you, N npc, X blocked, digits = distance field mod 10 where known):")
+    for yy in range(g.shape[0]):
+        row = ""
+        for xx in range(g.shape[1]):
+            if (xx, yy) == (x, y): row += "@"
+            elif (xx, yy) in bl: row += "X"
+            elif (xx, yy) in npcs: row += "N"
+            else: row += chars[g[yy, xx]] if g[yy, xx] < len(chars) else "?"
+        print("   " + row)
 env.close()
