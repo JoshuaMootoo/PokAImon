@@ -25,6 +25,8 @@ DEFAULTS = {
     "sprite_set": DEFAULT_SET,
     "fullscreen": False,
     "window_height": 720,
+    "volume": 100,          # percent, 0-100 in steps of 10
+    "display": 0,           # screen for fullscreen: 0 = main screen
 }
 
 
@@ -38,6 +40,10 @@ def load_settings() -> dict:
             print(f"Ignoring unreadable {SETTINGS_PATH}: {e}")
     if settings["aspect"] not in ASPECT_RATIOS:
         settings["aspect"] = DEFAULTS["aspect"]
+    try:
+        settings["volume"] = min(100, max(0, int(settings["volume"])))
+    except (TypeError, ValueError):
+        settings["volume"] = DEFAULTS["volume"]
     if settings["sprite_set"] not in SPRITE_SETS:
         settings["sprite_set"] = DEFAULTS["sprite_set"]
     return settings

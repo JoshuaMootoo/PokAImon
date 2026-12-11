@@ -16,6 +16,7 @@ class AudioOut:
     def __init__(self, sample_rate: int, max_latency: float = 0.12):
         self.enabled = False
         self.muted = False
+        self.volume = 1.0            # 0..1, from the Volume setting
         self.sample_rate = sample_rate
         self._max_buffered = int(sample_rate * max_latency)
         self._chunks = collections.deque()
@@ -43,6 +44,8 @@ class AudioOut:
         if not self.enabled or self.muted or len(samples) == 0:
             return
         chunk = samples.astype(np.int16) << 8
+        if self.volume < 1.0:
+            chunk = (chunk * max(self.volume, 0.0)).astype(np.int16)
         with self._lock:
             self._chunks.append(chunk)
             self._buffered += len(chunk)

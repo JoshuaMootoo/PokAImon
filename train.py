@@ -8,6 +8,12 @@ Usage:
     python train.py --reset-each-episode     # old behaviour: every episode restarts from init.state
 """
 
+# PySDL2 warns on stderr that it uses its bundled SDL2; PowerShell shows that
+# as a red NativeCommandError.  It's harmless, so hide it.
+import warnings
+warnings.filterwarnings("ignore", message="Using SDL2 binaries")
+
+
 import argparse
 import json
 import os
@@ -46,8 +52,10 @@ PPO_KWARGS = dict(
     gamma=0.998,
     gae_lambda=0.95,
     clip_range=0.2,
-    ent_coef=0.15,       # raised from 0.05 — policy was too deterministic to consistently
-                         # discover Route 1 exit; higher entropy accelerates exploration
+    ent_coef=0.02,       # was 0.15: that kept the policy almost uniformly random
+                         # (entropy 1.89 of a possible 1.95 after 30M steps), so it never
+                         # acted on what it learned.  Exploration now comes from the
+                         # novelty and route rewards instead.
     vf_coef=0.5,
     max_grad_norm=0.5,
     policy_kwargs=dict(
@@ -94,7 +102,8 @@ class LiveViewCallback(BaseCallback):
 # ---------------------------------------------------------------------------
 
 def make_env(rank: int, seed: int = 0, continue_on_reset: bool = True,
-             tile_obs: bool = True, ui_obs: bool = True):
+             tile_obs: bool = True, ui_obs: bool = True,
+             battle_obs: bool = True, world_obs: bool = True):
     def _init():
         set_random_seed(seed + rank)
         return PokemonBlueEnv(
@@ -108,6 +117,8 @@ def make_env(rank: int, seed: int = 0, continue_on_reset: bool = True,
             continue_on_reset=continue_on_reset,
             tile_obs=tile_obs,
             ui_obs=ui_obs,
+            battle_obs=battle_obs,
+            world_obs=world_obs,
         )
     return _init
 
@@ -151,6 +162,12 @@ class TileLogCallback(BaseCallback):
             with open(tmp, "w") as f:
                 json.dump(merged.to_json(map_name), f, indent=1)
             os.replace(tmp, self.path)
+            # Area links worker 0 has learned (readable; for checking routes)
+            world = self.training_env.env_method("world_map_json", indices=[0])[0]
+            world_path = os.path.join(os.path.dirname(self.path), "world_map.json")
+            with open(world_path + ".tmp", "w") as f:
+                json.dump(world, f, indent=1)
+            os.replace(world_path + ".tmp", world_path)
         except Exception as e:
             print(f"Could not save the tile log: {e}")
 
@@ -187,12 +204,15 @@ def main():
     # still be resumed: the envs are then built without it.
     # Same for the UI state ("ui"): a checkpoint keeps the layout it was
     # trained with.
-    tile_obs = ui_obs = True
+    tile_obs = ui_obs = battle_obs = world_obs = True
     if args.resume:
         keys = checkpoint_obs_keys(args.resume)
         tile_obs, ui_obs = "tiles" in keys, "ui" in keys
+        battle_obs, world_obs = "battle" in keys, "world" in keys
         missing = [name for name, on in (("the tile map", tile_obs),
-                                         ("the menu/UI state", ui_obs)) if not on]
+                                         ("the menu/UI state", ui_obs),
+                                         ("move knowledge", battle_obs),
+                                         ("the world map / route", world_obs)) if not on]
         if missing:
             print(f"This checkpoint was trained without {' and '.join(missing)} in its "
                   "observation, so it keeps that layout (it is still read and logged).  "
@@ -204,7 +224,8 @@ def main():
 
     vec_env = SubprocVecEnv([
         make_env(i, continue_on_reset=not args.reset_each_episode,
-                 tile_obs=tile_obs, ui_obs=ui_obs)
+                 tile_obs=tile_obs, ui_obs=ui_obs,
+                 battle_obs=battle_obs, world_obs=world_obs)
         for i in range(n_envs)
     ])
     vec_env = VecMonitor(vec_env)

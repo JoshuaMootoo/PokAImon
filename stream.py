@@ -20,9 +20,15 @@ Usage:
     python stream.py --watch-only          # just play the newest checkpoint, no learning
     python stream.py --speed 2             # 2x game speed (audio gets choppy above 1x)
 
-Keys: S settings (aspect ratio, sprite set, fullscreen), M mute,
+Keys: S settings (aspect ratio, sprite set, fullscreen, volume), M mute,
 F / F11 fullscreen, Q / Esc save and quit.  Settings live in settings.json.
 """
+
+# PySDL2 warns on stderr that it uses its bundled SDL2; PowerShell shows that
+# as a red NativeCommandError.  It's harmless, so hide it.
+import warnings
+warnings.filterwarnings("ignore", message="Using SDL2 binaries")
+
 
 import argparse
 import glob
@@ -100,6 +106,9 @@ def match_layout(env, path):
     if "ui" not in keys:
         print(f"{path} was trained without the menu/UI state in its observation; "
               "it plays without it (the UI state is still shown).")
+    if "battle" not in keys or "world" not in keys:
+        print(f"{path} was trained without move knowledge / the world route in its "
+              "observation; it plays without them.  Start with --fresh for a model that sees them.")
 
 
 def check_compatible(model, path, env):
@@ -139,6 +148,8 @@ class LiveEnv(gymnasium.Wrapper):
     def step(self, action):
         self.live.before_step(int(action))
         result = self.env.step(action)
+        # Show the button actually pressed (the autopilot may have walked)
+        self.live.overlay.set_action(ACTIONS[self.env.unwrapped.last_action])
         self.live.after_step()
         return result
 
@@ -194,6 +205,9 @@ class Live:
     def next_forced_action(self):
         """Random move while unsticking, else None (let the model decide)."""
         a = self.args
+        if self.env.autopilot_ready():
+            self.random_left = 0       # following a known route: nothing to unstick
+            return None
         if a.stuck_after and self.env.steps_since_new_tile >= a.stuck_after and self.random_left == 0:
             self.random_left = UNSTICK_BURST
             self.overlay.toast("Stuck for a while: trying random moves", (255, 210, 80))
@@ -408,6 +422,8 @@ def main():
     if audio and args.mute:
         audio.toggle_mute()
     overlay.muted = bool(audio and audio.muted)
+    overlay.audio = audio
+    overlay.apply_volume()
 
     live = Live(env, overlay, audio, args)
     env.frame_callback = live.on_frame

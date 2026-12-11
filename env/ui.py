@@ -199,6 +199,10 @@ def read_ui(mem, tiles: np.ndarray | None = None) -> UIState:
             ui.state = BATTLE_TEXT
         elif bottom_box and (font or ui.text):
             ui.state = TEXT
+        elif font:
+            # Full-screen pages with no cursor (a Pokemon's summary, the
+            # Pokedex entry, the trainer card...): B closes them.
+            ui.state = OTHER_MENU
         else:
             ui.state = FREE
         return ui
