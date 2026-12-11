@@ -327,12 +327,19 @@ class GameGuide:
         """
         # Walk forward through milestones, advancing as far as the game state
         # allows.  We stop at the first milestone whose detector returns False.
-        while self.milestone_index < NUM_MILESTONES - 1:
-            _name, _target, detector = MILESTONES[self.milestone_index + 1]
-            if detector(badges, visited_maps, events or (lambda i: False)):
-                self.milestone_index += 1
+        # Re-checked from the start every step, so a step the story needs
+        # (Bill's S.S. Ticket) is never skipped: a run that beat Misty
+        # before seeing Bill is sent back to Bill.  Bonuses are only paid
+        # once (see _last_rewarded).
+        ev = events or (lambda i: False)
+        k = 0
+        while k < NUM_MILESTONES - 1:
+            _name, _target, detector = MILESTONES[k + 1]
+            if detector(badges, visited_maps, ev):
+                k += 1
             else:
                 break
+        self.milestone_index = k
 
         # Fire a one-time bonus for every newly reached milestone.
         bonus = 0.0

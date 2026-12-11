@@ -178,6 +178,11 @@ class WorldGraph:
         # dest warp index)].  A warp lands on the dest map's warp with that
         # index, which tells which ladder of a cave floor you come out on.
         self.warps: dict[int, list] = {}
+        # Map edge crossings: (map, dir) -> (y alignment, x alignment) from
+        # the connection header.  Walking off the W/E edge at row y lands
+        # on row y + y_align, column x_align of the neighbour (N/S: column
+        # x + x_align, row y_align).
+        self.conn_align: dict[tuple, tuple] = {}
         self.first_exits = None   # exits of the first map change of the last route()
         self._reach_cache = {}
 
@@ -189,7 +194,11 @@ class WorldGraph:
         conns = mem[W_CUR_MAP_CONNECTIONS]
         for d in DIRS:
             if conns & CONNECTION_BITS[d]:
-                links.setdefault(mem[W_CONNECTION_HEADERS[d]], []).append((d,))
+                hdr = W_CONNECTION_HEADERS[d]
+                links.setdefault(mem[hdr], []).append((d,))
+                ya, xa = mem[hdr + 7], mem[hdr + 8]
+                self.conn_align[(m, d)] = (ya - 256 if ya > 127 else ya,
+                                           xa - 256 if xa > 127 else xa)
         n = min(mem[W_NUM_WARPS], 32)
         table = []
         for i in range(n):
@@ -285,6 +294,35 @@ class WorldGraph:
                 sqs.extend(cells)
             return frozenset(sqs)
 
+        def edge_arrival(m, nb, exits, mask):
+            """Where walking off m's edge lands in nb, from the edge squares
+            that can be walked to (mask): a map split in two (Cerulean's
+            west edge) only leads into the matching part of the next map."""
+            if not exits or any(e[0] == "warp" for e in exits):
+                return None
+            grid = tile_map.grid(m)
+            ngrid = tile_map.grid(nb)
+            if grid is None or ngrid is None:
+                return None
+            nh, nw = ngrid.shape
+            sqs = set()
+            for e in exits:
+                al = self.conn_align.get((m, e[0]))
+                if al is None:
+                    return None
+                ya, xa = al
+                for x, y in _exit_squares(grid, e):
+                    if not mask[y, x]:
+                        continue
+                    if e[0] in ("W", "E"):
+                        nx, ny = xa, y + ya
+                    else:
+                        nx, ny = x + xa, ya
+                    if 0 <= nx < nw and 0 <= ny < nh and ngrid[ny, nx] not in (
+                            T.WALL, T.TREE, T.WATER, T.SIGN):
+                        sqs.add((nx, ny))
+            return frozenset(sqs) or None
+
         def merge_connected(nb, exact):
             """Join landing squares of nb that are walkable to each other
             (a gate's two door squares, a wide exit): they are one way on."""
@@ -333,7 +371,8 @@ class WorldGraph:
             if grid is None or not arrival:
                 return [(nb, 1, es, arr) for nb, es, arr in groups(m)]
             key = (m, arrival, abilities, hash(grid.tobytes()),
-                   tuple(sorted(blocked.get(m, ()))), len(self.warps))
+                   tuple(sorted(blocked.get(m, ()))), len(self.warps),
+                   getattr(tile_map, "version", 0), len(self.conn_align))
             hit = self._reach_cache.get(key)
             if hit is None:
                 bl = set(blocked.get(m, ()))
@@ -344,11 +383,12 @@ class WorldGraph:
                 for nb, es, arr in groups(m):
                     ok_known = [e for e in es if _reaches(seen_known, known, e)]
                     if ok_known:
-                        hit.append((nb, 1, tuple(ok_known), arr))
+                        hit.append((nb, 1, tuple(ok_known),
+                                    edge_arrival(m, nb, ok_known, seen_known) or arr))
                         continue
                     ok = [e for e in es if _reaches(seen, grid, e)]
                     if ok:
-                        hit.append((nb, 3, tuple(ok), arr))
+                        hit.append((nb, 3, tuple(ok), edge_arrival(m, nb, ok, seen) or arr))
                 if len(self._reach_cache) > 512:
                     self._reach_cache.clear()
                 self._reach_cache[key] = hit
@@ -427,6 +467,8 @@ class WorldGraph:
                 "service": service_of(self.tilesets.get(m)),
                 "talked": sorted(self.talked.get(m, ())),
                 "warps": [list(w) for w in self.warps.get(m, ())],
+                "align": {d: list(self.conn_align[(m, d)]) for d in DIRS
+                          if (m, d) in self.conn_align},
                 "links": [{"to": int(nb), "name": map_name(nb) if map_name else str(nb),
                            "exits": [list(e) for e in exits]}
                           for nb, exits in sorted(self.links[m].items())],
@@ -446,6 +488,8 @@ class WorldGraph:
                 g.tilesets[mid] = int(m["tileset"])
             if m.get("talked"):
                 g.talked[mid] = set(int(i) for i in m["talked"])
+            for d, al in (m.get("align") or {}).items():
+                g.conn_align[(mid, d)] = tuple(int(v) for v in al)
             if m.get("warps"):
                 g.warps[mid] = [tuple(int(v) for v in w) for w in m["warps"]]
         return g
