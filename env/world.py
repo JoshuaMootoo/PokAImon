@@ -861,7 +861,18 @@ class Navigator:
         heal: the team needs healing and target is a Pokemon Center."""
         self.heal = heal
         if mem[W_IS_IN_BATTLE]:
+            self._in_battle = True
             return
+        if getattr(self, "_in_battle", False):
+            # A battle just ended.  A square blocked just before it was most
+            # likely the trainer who walked up to start it (or the rival's
+            # cutscene), not a wall: forget those.
+            self._in_battle = False
+            here = self.blocked.get(mem[W_CUR_MAP], {})
+            for sq, until in list(here.items()):
+                if until - 400 >= self._steps - 40:
+                    del here[sq]
+                    self._plan_step = -1000
         m = mem[W_CUR_MAP]
         new_map = m != self.map_id
         if new_map:

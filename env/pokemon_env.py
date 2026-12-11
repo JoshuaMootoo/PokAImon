@@ -35,6 +35,7 @@ def _rom_tables(rom_path):
         _ROM_DATA[rom_path] = (B.MoveData(rom), Wd.TownMap(rom))
     return _ROM_DATA[rom_path]
 
+W_JOY_IGNORE = 0xCD6B     # wJoyIgnore: buttons the game is ignoring (cutscenes)
 ACTIONS = ['up', 'down', 'left', 'right', 'a', 'b', 'start']
 
 PRESS = {
@@ -1054,9 +1055,16 @@ class PokemonBlueEnv(gymnasium.Env):
             return None
         mem = self.pyboy.memory
         nav = self.nav
-        if is_in_battle(mem) or self.evolving:
+        if self.evolving:
             return None
         st = self.ui.state
+        if is_in_battle(mem):
+            # Fights are the AI's, but "Wild X appeared!" and the like are
+            # just read on (B can't pick anything by mistake there).
+            if st == U.BATTLE_TEXT and self.ui.waiting:
+                self.autopilot_mode = "dialog"
+                return ACTIONS.index("b")
+            return None
         if st != U.FREE or self.ui.waiting:
             if st in (U.TEXT, U.FREE, U.OTHER_MENU) and (self.ui.waiting or st == U.TEXT):
                 # B reads on like A does, but can't start the same
@@ -1103,8 +1111,11 @@ class PokemonBlueEnv(gymnasium.Env):
         # Turning / pressing A doesn't move, nor does pushing against the
         # wall next to a door warp (that's how those warps are used).
         talking = self.nav.talk_action is not None or self.nav.steps_to_exit == 0
+        # The game ignoring the pad (a trainer walking up, a cutscene) is not
+        # a bump either.
+        joy_ignored = mem[W_JOY_IGNORE] != 0
         if self.autopilot_active and pos == self._auto_last_pos and self.ui.state == U.FREE \
-                and not talking:
+                and not talking and not joy_ignored:
             self._auto_fail += 1
         else:
             self._auto_fail = 0
