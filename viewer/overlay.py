@@ -113,6 +113,7 @@ MILESTONE_TITLES = {
     "start": "Setting off from Pallet Town",
     "got_parcel": "Got Oak's Parcel",
     "parcel_delivered": "Parcel delivered to Oak",
+    "got_ss_ticket": "Got the S.S. Ticket from Bill",
     "mt_moon": "Mt. Moon",
     "elite_four": "The Elite Four",
     "hall_of_fame": "Hall of Fame!",

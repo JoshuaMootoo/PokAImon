@@ -39,6 +39,9 @@ MAP_ROUTE_2          = 0x0D
 MAP_ROUTE_3          = 0x0E
 MAP_ROUTE_4          = 0x0F
 MAP_ROUTE_22         = 0x21
+MAP_ROUTE_24         = 0x23
+MAP_ROUTE_25         = 0x24
+MAP_BILLS_HOUSE      = 0x58
 MAP_OAKS_LAB         = 0x28
 MAP_VIRIDIAN_MART    = 0x2A
 MAP_VIRIDIAN_GYM     = 0x2D
@@ -88,6 +91,12 @@ EVENT_GOT_STARTER = 0x22
 EVENT_GOT_POKEDEX = 0x25
 EVENT_OAK_GOT_PARCEL = 0x38
 EVENT_GOT_OAKS_PARCEL = 0x39
+# Bill (Route 25): talk to him (he's stuck as a Pokemon, say YES), use
+# the Cell Separator PC at the back of the room, talk to him again.
+EVENT_MET_BILL = 0x550
+EVENT_USED_CELL_SEPARATOR_ON_BILL = 0x55B
+EVENT_GOT_SS_TICKET = 0x55C
+EVENT_BILL_SAID_USE_CELL_SEPARATOR = 0x55E
 
 
 def event_reader(mem):
@@ -153,11 +162,18 @@ MILESTONES = [
      MAP_CERULEAN_CITY,
      lambda b, vm, ev: MAP_MT_MOON_1F in vm),
 
-    # 8 — reached Cerulean City.  Challenge Misty; then head north to Bill
-    #     on Route 25 to get the S.S. Ticket before going to Vermilion.
+    # 8 — reached Cerulean City.  Story first: go north over Nugget Bridge
+    #     (Route 24) and east along Route 25 to Bill's house.  Bill gives
+    #     the S.S. Ticket, without which the S.S. Anne (and HM01 Cut) can't
+    #     be reached.
     ("cerulean_city",
-     MAP_CERULEAN_GYM,
+     MAP_BILLS_HOUSE,
      lambda b, vm, ev: MAP_CERULEAN_CITY in vm),
+
+    # 9 — got the S.S. Ticket from Bill.  Back to Cerulean to beat Misty.
+    ("got_ss_ticket",
+     MAP_CERULEAN_GYM,
+     lambda b, vm, ev: ev(EVENT_GOT_SS_TICKET)),
 
     # 9 — Cascade Badge earned.  Head south/east to Vermilion City.
     ("badge_cascade",
@@ -253,7 +269,8 @@ MILESTONES = [
      lambda b, vm, ev: MAP_HALL_OF_FAME in vm),
 ]
 
-NUM_MILESTONES = len(MILESTONES)  # 25
+NUM_MILESTONES = len(MILESTONES)  # 26
+MILESTONE_LAYOUT = 2        # bump when milestones are inserted (see load_state_dict)
 
 # Reward given each time a new milestone is unlocked.
 MILESTONE_BONUS = 10.0
@@ -331,11 +348,24 @@ class GameGuide:
 
     def state_dict(self) -> dict:
         return {"milestone_index": self.milestone_index,
-                "last_rewarded": self._last_rewarded}
+                "milestone_name": self.milestone_name,
+                "last_rewarded": self._last_rewarded,
+                "layout": MILESTONE_LAYOUT}
 
     def load_state_dict(self, state: dict) -> None:
-        self.milestone_index = int(state.get("milestone_index", 0))
-        self._last_rewarded = int(state.get("last_rewarded", self.milestone_index))
+        idx = int(state.get("milestone_index", 0))
+        last = int(state.get("last_rewarded", idx))
+        if state.get("layout", 1) < 2:
+            # Saved before "got_ss_ticket" was added after cerulean_city.
+            if idx > 8:
+                idx += 1
+            if last > 8:
+                last += 1
+        names = [m[0] for m in MILESTONES]
+        if state.get("milestone_name") in names:
+            idx = names.index(state["milestone_name"])
+        self.milestone_index = min(idx, NUM_MILESTONES - 1)
+        self._last_rewarded = min(last, NUM_MILESTONES - 1)
 
     # ------------------------------------------------------------------
     # Observation features (read-only properties)

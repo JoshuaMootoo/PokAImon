@@ -524,6 +524,29 @@ def _can_step(grid, ax, ay, bx, by, walls, blocked) -> bool:
     return True
 
 
+# Things to press A on that aren't people, while a story event needs them:
+# map -> [((x, y), fn(event) -> bool)].  Event numbers from pret/pokered
+# constants/event_constants.asm.
+W_EVENT_FLAGS = 0xD747
+STORY_OBJECTS = {
+    # Bill's house: once Bill (stuck as a Pokemon) has walked into his
+    # machine, run the Cell Separation System on the PC at the back.
+    0x58: [((1, 4), lambda ev: ev(0x55E) and not ev(0x55B))],
+}
+# Maps where a yes/no prompt should be answered YES (Bill asks for help).
+YES_MAPS = {0x58}
+
+
+def story_objects(mem, m) -> list:
+    """[(pseudo sprite index, x, y)] of story objects active on map m."""
+    out = []
+    ev = lambda i: bool(mem[W_EVENT_FLAGS + (i >> 3)] & (1 << (i & 7)))
+    for k, ((ox, oy), cond) in enumerate(STORY_OBJECTS.get(m, ())):
+        if cond(ev):
+            out.append((200 + k, ox, oy))
+    return out
+
+
 def _exit_squares(grid, e):
     h, w = grid.shape
     if e[0] == "warp":
@@ -958,12 +981,18 @@ class Navigator:
 
     def _plan_talk(self, mem, m, x, y, grid, blocked) -> None:
         """Walk next to someone not talked to yet (or the nurse, to heal),
-        face them and press A.  Counters count: you can talk across one."""
+        face them and press A.  Counters count: you can talk across one.
+        Story objects that aren't people (Bill's Cell Separator PC) come
+        first while the story needs them."""
         npcs = T.npc_sprites(mem)
-        if not npcs:
+        story = story_objects(mem, m)
+        if not npcs and not story:
             return
         done = self.graph.talked.setdefault(m, set())
-        if self.heal:
+        if story and not self.heal:
+            todo = story
+            done = set()                        # keep trying until the story moves on
+        elif self.heal:
             if service_of(mem[W_CUR_MAP_TILESET]) != "heal":
                 return                          # not here: head for the Center
             # The nurse stands at the top, behind the counter.

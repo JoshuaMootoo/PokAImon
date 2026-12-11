@@ -1065,8 +1065,9 @@ class PokemonBlueEnv(gymnasium.Env):
                 return ACTIONS.index("b")
             if st == U.YES_NO:
                 self.autopilot_mode = "dialog"
-                heal_here = Wd.service_of(nav.graph.tilesets.get(mem[MAP_ID])) == "heal"
-                return ACTIONS.index("a" if heal_here else "b")
+                yes = (Wd.service_of(nav.graph.tilesets.get(mem[MAP_ID])) == "heal"
+                       or mem[MAP_ID] in Wd.YES_MAPS)
+                return ACTIONS.index("a" if yes else "b")
             if st in (U.START_MENU, U.LIST_MENU, U.PARTY_MENU, U.OTHER_MENU):
                 self.autopilot_mode = "dialog"
                 return ACTIONS.index("b")
