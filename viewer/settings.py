@@ -26,6 +26,7 @@ DEFAULTS = {
     "fullscreen": False,
     "window_height": 720,
     "volume": 100,          # percent, 0-100 in steps of 10
+    "display": 0,           # screen for fullscreen: 0 = main screen
 }
 
 

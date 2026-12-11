@@ -354,6 +354,11 @@ class PokemonBlueEnv(gymnasium.Env):
         if auto is not None:
             action = auto
         else:
+            if (ACTIONS[int(action)] == "start" and self.autopilot
+                    and not is_in_battle(self.pyboy.memory) and self.ui.state == U.FREE):
+                # The start menu does nothing for the AI out of battle yet
+                # (it opened and closed it for minutes at a time): B instead.
+                action = ACTIONS.index("b")
             action = self._avoid_known_wall(int(action))
             action = self._avoid_empty_move(int(action))
             self._move_pick = self._picked_move(int(action))
@@ -1173,7 +1178,7 @@ class PokemonBlueEnv(gymnasium.Env):
             self.nav.block(pos[0], pos[1] + dx, pos[2] + dy)
             self.nav._plan_step = -1000          # re-plan around it
             self._auto_fail = 0
-            self._auto_cooldown = 30
+            self._auto_cooldown = 12
             return None
         return move
 

@@ -238,7 +238,13 @@ class Overlay:
 
     def _open_window(self):
         if self.settings["fullscreen"]:
-            pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+            # On the chosen screen (main screen by default): left to itself
+            # SDL picks the screen the window was last on.
+            d = min(int(self.settings.get("display", 0)), self._num_displays() - 1)
+            try:
+                pygame.display.set_mode((0, 0), pygame.FULLSCREEN, display=d)
+            except (TypeError, pygame.error):
+                pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
         else:
             h = int(self.settings.get("window_height", 720))
             ratio = ASPECT_RATIOS[self.settings["aspect"]] or 16 / 9
@@ -420,7 +426,20 @@ class Overlay:
             ("Pokémon sprites", SPRITE_SETS[key][1], note),
             ("Fullscreen", "On" if self.settings["fullscreen"] else "Off", None),
             ("Volume", f"{self.settings['volume']}%", None),
+            ("Fullscreen on", self._display_label(), None),
         ]
+
+    def _display_label(self):
+        n = self._num_displays()
+        d = min(int(self.settings.get("display", 0)), n - 1)
+        return "Main screen" if d == 0 else f"Screen {d + 1}"
+
+    @staticmethod
+    def _num_displays():
+        try:
+            return max(1, len(pygame.display.get_desktop_sizes()))
+        except Exception:                      # noqa: BLE001
+            return 1
 
     def _settings_key(self, key):
         if self._dropdown_open is not None:
@@ -537,6 +556,13 @@ class Overlay:
         elif row == 2:
             self._set_fullscreen(not self.settings["fullscreen"])
             return
+        elif row == 4:
+            n = self._num_displays()
+            self.settings["display"] = (int(self.settings.get("display", 0)) + delta) % n
+            save_settings(self.settings)
+            if self.settings["fullscreen"]:
+                self._open_window()
+            return
         elif row == 3:
             vol = min(100, max(0, self.settings["volume"] + 5 * delta))
             self.settings["volume"] = vol
@@ -582,7 +608,7 @@ class Overlay:
         shade = pygame.Surface(canvas.get_size(), pygame.SRCALPHA)
         shade.fill((5, 7, 14, 170))
         canvas.blit(shade, (0, 0))
-        w, h = 600, 362
+        w, h = 600, 114 + 62 * len(self._settings_rows())
         x = (canvas.get_width() / self.k - w) / 2
         y = (DESIGN_H - h) / 2
         box = self.R(x, y, w, h)
