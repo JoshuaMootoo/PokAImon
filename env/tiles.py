@@ -150,16 +150,63 @@ def overworld_settled(mem) -> bool:
             and mem[W_WALK_COUNTER] == 0)
 
 
+W_OVERWORLD_MAP = 0xC6E8     # current map's blocks, with a 3-block border
+W_CUR_MAP_HEIGHT = 0xD368
+W_CUR_MAP_WIDTH = 0xD369
+W_TILESET_BANK = 0xD52B
+W_TILESET_BLOCKS_PTR = 0xD52C   # 2 bytes, little-endian
+MAP_BORDER = 3
+_block_cache: dict = {}
+
+
+def _block_tiles(mem, bank, ptr, blk) -> bytes:
+    key = (bank, ptr, blk)
+    b = _block_cache.get(key)
+    if b is None:
+        a = ptr + blk * 16
+        if 0x4000 <= a < 0x8000:
+            b = bytes(mem[bank, a:a + 16])
+        else:
+            b = bytes(mem[a:a + 16])
+        if len(_block_cache) > 8192:
+            _block_cache.clear()
+        _block_cache[key] = b
+    return b
+
+
+def view_tiles(mem, px, py) -> np.ndarray:
+    """(9, 10) tile ids the game checks for collision (each square's
+    bottom-left 8x8 tile) around the player, from wOverworldMap + the
+    tileset's blocks."""
+    w, h = mem[W_CUR_MAP_WIDTH], mem[W_CUR_MAP_HEIGHT]
+    bank = mem[W_TILESET_BANK]
+    ptr = mem[W_TILESET_BLOCKS_PTR] | (mem[W_TILESET_BLOCKS_PTR + 1] << 8)
+    stride = w + 2 * MAP_BORDER
+    out = np.zeros((VIEW_H, VIEW_W), dtype=np.uint8)
+    for r in range(VIEW_H):
+        y = py - PLAYER_ROW + r
+        by = (y >> 1) + MAP_BORDER
+        for c in range(VIEW_W):
+            x = px - PLAYER_COL + c
+            bx = (x >> 1) + MAP_BORDER
+            if 0 <= bx < stride and 0 <= by < h + 2 * MAP_BORDER:
+                blk = mem[W_OVERWORLD_MAP + by * stride + bx]
+            else:
+                blk = 0
+            out[r, c] = _block_tiles(mem, bank, ptr, blk)[((y & 1) * 2 + 1) * 4 + (x & 1) * 2]
+    return out
+
+
 def read_view(mem, with_npcs: bool = True) -> np.ndarray:
     """Classify the 9x10 squares on screen.  Returns uint8 (9, 10); the player
     is at [4, 4].  Warps, signs and (optionally) NPCs are drawn over terrain."""
-    tiles = np.frombuffer(bytes(mem[W_TILE_MAP:W_TILE_MAP + SCREEN_W * SCREEN_H]),
-                          dtype=np.uint8).reshape(SCREEN_H, SCREEN_W)
-    # Bottom-left 8x8 tile of each 16x16 square, the one the game checks.
-    corner = tiles[1::2, 0::2]                      # (9, 10)
-    view = LOOKUP[mem[W_CUR_MAP_TILESET], corner].copy()
-
     px, py = mem[W_X_COORD], mem[W_Y_COORD]
+    # The squares on screen, read from the map's own block data rather than
+    # the screen buffer: the buffer is sometimes caught half-redrawn (battle
+    # transitions, text boxes closing), which logged bridges and paths as
+    # walls (Nugget Bridge).
+    corner = view_tiles(mem, px, py)
+    view = LOOKUP[mem[W_CUR_MAP_TILESET], corner].copy()
 
     def put(x, y, cls):
         col, row = x - px + PLAYER_COL, y - py + PLAYER_ROW
